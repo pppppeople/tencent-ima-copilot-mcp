@@ -1,5 +1,7 @@
 # IMA Copilot MCP 服务器
 
+现役线：fix/ima-sse-parser-20260805（部署/日常工作在此线；main 为受保护集成线，只经 PR+CI 合入）。
+
 基于 FastMCP v2 框架的腾讯 IMA Copilot MCP (Model Context Protocol) 服务器，**使用环境变量配置**，简化项目结构，专注于 MCP 协议实现。
 
 ## ✨ 主要特性
