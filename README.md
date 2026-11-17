@@ -23,7 +23,7 @@
 ## 🚀 最新进展 (2025-12-21)
 
 - ✅ **服务器成功运行**: 已验证基于 FastMCP 2.14.1 的 HTTP 传输模式正常工作。
-- ✅ **修复启动报错**: 解决了 `AttributeError: 'FastMCP' object has no attribute 'on_shutdown'` 问题（通过在当前版本中禁用该钩子）。
+- ✅ **修复启动报错**: 解决了 `AttributeError: 'FastMCP' object has no attribute 'on_shutdown'` 问题（不注册该钩子；已移除停用的旧实现注释）。
 - ✅ **全流程验证**: 验证了从 Token 刷新、会话初始化到 SSE 流式响应解析的完整链路，支持长回复（35秒+响应已验证）。
 
 ## 快速开始
