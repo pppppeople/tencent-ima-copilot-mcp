@@ -82,6 +82,7 @@ async def query(question: str, knowledge_base_id: str | None = None) -> dict[str
         "ok": ok, "question": question, "answer": text,
         "status": status, "truncated": bool(structured.get("truncated", False)),
         "error_category": structured.get("error_category"),
+        "references": structured.get("references", []),
     }
     if not ok:
         payload["error"] = structured.get("error") or "MCP 未返回完整成功结果"

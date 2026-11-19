@@ -280,3 +280,102 @@ async def test_json_api_error_does_not_become_success(client, monkeypatch):
     result = await client.ask_question_complete("test")
     assert result.status == "failed" and result.error_category == "api"
     assert response.json_reads == 1 and response.iterations == 0
+
+
+def reference_frame(files):
+    return {"Type": "fileList", "Data": {"file_list": {"files": files}}}
+
+
+@pytest.mark.parametrize("wire_format", ["sse", "json"])
+async def test_normalized_references_preserve_order_and_missing_fields(client, monkeypatch, wire_format):
+    files = [
+        {"id": "b", "type": 1, "title": "  乙  ", "jump_url": "https://example.test/b"},
+        {"id": "a", "title": "甲"},
+        {"id": "b", "title": "重复乙", "jump_url": "https://example.test/changed"},
+        {"title": "只有标题"}, {"title": "只有标题"},
+        {"id": "只有标识"},
+        {"jump_url": "https://example.test/link"},
+        {"jump_url": "https://example.test/link", "title": "重复链接"},
+        {"title": "  ", "id": "", "jump_url": " "}, {},
+        # 同名而 ID 不同的来源不能合并。
+        {"id": "c", "title": "甲"},
+    ]
+    if wire_format == "sse":
+        response = Response([sse(text_frame("回答"), reference_frame(files), reference_frame(files[:2]))])
+    else:
+        response = Response(content_type="application/json", data={"msgs": [{
+            "type": 3, "content": {"answer": "回答", "context_refs": json.dumps({"medias": files})},
+        }]})
+    attach_response(client, monkeypatch, response)
+    result = await client.ask_question_complete("test")
+    assert result.status == "complete"
+    assert [ref.model_dump() for ref in result.references] == [
+        {"title": "乙", "source_id": "b", "url": "https://example.test/b", "order": 1},
+        {"title": "甲", "source_id": "a", "url": None, "order": 2},
+        {"title": "只有标题", "source_id": None, "url": None, "order": 3},
+        {"title": None, "source_id": "只有标识", "url": None, "order": 4},
+        {"title": None, "source_id": None, "url": "https://example.test/link", "order": 5},
+        {"title": "甲", "source_id": "c", "url": None, "order": 6},
+    ]
+    # 旧消息保持全部条目，不因规范化而改写或删除。
+    knowledge = [msg for msg in result.messages if isinstance(msg, KnowledgeBaseMessage)]
+    assert len(knowledge[0].medias) == len(files)
+    assert knowledge[0].medias[0].title == "  乙  "
+    assert len(knowledge) == (2 if wire_format == "sse" else 1)
+
+
+@pytest.mark.parametrize("outcome, status", [
+    ("eof", "complete"), ("network", "partial"), ("parse", "partial"),
+    ("references_only", "failed"), ("references_network", "failed"),
+    ("api", "failed"),
+])
+async def test_references_survive_every_terminal_status(client, monkeypatch, outcome, status):
+    frames = [reference_frame([{"id": "ref", "title": "来源", "jumpUrl": "https://example.test/ref"}])]
+    if outcome not in {"references_only", "references_network"}:
+        frames.append(text_frame("回答"))
+    if outcome == "api":
+        frames.append({"Code": 41, "Msg": "synthetic"})
+    wire = sse(*frames)
+    if outcome == "parse":
+        wire += b'data: {broken}\n\n'
+    error = aiohttp.ClientConnectionError("synthetic") if "network" in outcome else None
+    attach_response(client, monkeypatch, Response([wire], error=error))
+    result = await client.ask_question_complete("test")
+    assert result.status == status
+    assert [ref.model_dump() for ref in result.references] == [
+        {"title": "来源", "source_id": "ref", "url": "https://example.test/ref", "order": 1},
+    ]
+    assert any(isinstance(msg, KnowledgeBaseMessage) for msg in result.messages)
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+async def test_retry_retains_earlier_references(client, monkeypatch, retry_succeeds):
+    import src.ima_client as module
+    monkeypatch.setattr(module, "wait_exponential", lambda **kwargs: wait_none())
+    client.config.retry_count = 1
+    first = Response([sse(reference_frame([{"id": "first"}]))],
+                     error=aiohttp.ClientConnectionError("synthetic"))
+    second = Response([sse(text_frame("回答"), reference_frame([{"id": "second"}]))]) if retry_succeeds else Response(
+        error=aiohttp.ClientConnectionError("synthetic"))
+    post = attach_response(client, monkeypatch, first)
+    post.side_effect = [first, second]
+    result = await client.ask_question_complete("test")
+    assert result.status == ("complete" if retry_succeeds else "failed")
+    assert [ref.source_id for ref in result.references] == (["first", "second"] if retry_succeeds else ["first"])
+    assert post.await_count == 2
+
+
+@pytest.mark.parametrize("with_text", [True, False])
+async def test_deadline_preserves_references(client, monkeypatch, with_text):
+    async def stream(*args, **kwargs):
+        yield client._parse_sse_message(json.dumps(reference_frame([{"id": "ref"}])))
+        if with_text:
+            yield TextMessage(type=MessageType.TEXT, content="回答", text="回答")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client, "init_session", AsyncMock(return_value="test-session"))
+    monkeypatch.setattr(client, "ask_question", stream)
+    result = await client.ask_question_complete("test", timeout=0.02)
+    assert result.status == ("partial" if with_text else "failed")
+    assert result.error_category == "timeout"
+    assert [ref.source_id for ref in result.references] == ["ref"]

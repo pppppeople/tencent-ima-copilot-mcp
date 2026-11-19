@@ -3,7 +3,7 @@
 """
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, HttpUrl, field_serializer, ConfigDict
+from pydantic import BaseModel, Field, HttpUrl, field_serializer, model_validator, ConfigDict
 from enum import Enum
 
 
@@ -41,9 +41,9 @@ class KnowledgeBaseInfo(BaseModel):
 
 class MediaInfo(BaseModel):
     """媒体信息模型"""
-    id: str
-    type: int
-    title: str
+    id: Optional[str] = None
+    type: Optional[int] = None
+    title: Optional[str] = None
     subtitle: Optional[str] = None
     introduction: Optional[str] = None
     logo: Optional[HttpUrl] = None
@@ -73,13 +73,56 @@ class TextMessage(IMAMessage):
     text: str
 
 
+class AnswerReference(BaseModel):
+    """引用的首次出现顺序；缺少的来源字段保持为空。"""
+    title: Optional[str] = None
+    source_id: Optional[str] = None
+    url: Optional[str] = None
+    order: int = Field(ge=1)
+
+
+def normalize_references(messages: List[IMAMessage]) -> List[AnswerReference]:
+    """按 ID、链接、仅标题的优先级去重，保留首次出现的字段。"""
+    references: List[AnswerReference] = []
+    seen = set()
+    for message in messages:
+        if not isinstance(message, KnowledgeBaseMessage):
+            continue
+        for media in message.medias or []:
+            title = (media.title or "").strip() or None
+            source_id = (media.id or "").strip() or None
+            url = (media.jump_url or "").strip() or None
+            if source_id is not None:
+                key = ("id", source_id)
+            elif url is not None:
+                key = ("url", url)
+            elif title is not None:
+                key = ("title", title)
+            else:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            references.append(AnswerReference(
+                title=title, source_id=source_id, url=url, order=len(references) + 1,
+            ))
+    return references
+
+
 class AnswerResult(BaseModel):
     """一次问答的终态；部分回答不可作为完整成功交付。"""
     status: Literal["complete", "partial", "failed"]
     messages: List[IMAMessage] = Field(default_factory=list)
+    references: List[AnswerReference] = Field(default_factory=list)
     truncated: bool = False
     error_category: Optional[str] = None
     error: Optional[str] = None
+
+    @model_validator(mode="after")
+    def collect_references(self) -> "AnswerResult":
+        if not self.references:
+            self.references = normalize_references(self.messages)
+        return self
 
 
 class IMAResponse(BaseModel):

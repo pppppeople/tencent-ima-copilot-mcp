@@ -40,7 +40,7 @@ def answer(status="complete", category=None):
             KnowledgeBaseMessage(type=MessageType.KNOWLEDGE_BASE, medias=[
                 MediaInfo(id="test-ref", type=1, title="合成资料", introduction="合成简介"),
             ]),
-        ] if status != "failed" else [],
+        ],
         truncated=status == "partial", error_category=category,
         error="回答已截断，未完整接收" if status == "partial" else ("合成失败" if status == "failed" else None),
     )
@@ -56,6 +56,7 @@ async def test_mcp_protocol_preserves_completeness_and_text(server, monkeypatch,
     assert result.structured_content == {
         "ok": status == "complete", "status": status, "truncated": status == "partial",
         "error_category": category, "error": answer(status, category).error,
+        "references": [{"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1}],
     }
     if status == "complete":
         assert [item.text for item in result.content] == [
@@ -72,6 +73,7 @@ async def test_validation_errors_use_mcp_error_flag(server, params):
         result = await client.call_tool("ask_with_kb", params, raise_on_error=False)
     assert result.is_error and result.structured_content["status"] == "failed"
     assert result.structured_content["error_category"] == "validation"
+    assert result.structured_content["references"] == []
 
 
 @pytest.mark.parametrize("status, category", [("complete", None), ("partial", "payload"), ("failed", "network")])
@@ -83,6 +85,10 @@ async def test_query_reads_real_mcp_structured_result(server, monkeypatch, statu
     assert payload["status"] == status
     assert payload["truncated"] is (status == "partial")
     assert payload["error_category"] == category
+    assert payload["references"] == [
+        {"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1},
+    ]
+    assert payload["question"] == "test" and isinstance(payload["answer"], str)
     if status == "partial":
         assert "截断" in payload["answer"]
 
@@ -113,3 +119,4 @@ async def test_query_does_not_infer_success_or_failure_from_text_prefix(monkeypa
     result.structured_content = None
     payload = await query_ima.query("test")
     assert payload["ok"] is False and payload["status"] == "failed"
+    assert payload["references"] == []

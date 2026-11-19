@@ -33,6 +33,7 @@ from tenacity import (
 from .models import (
     IMAConfig,
     AnswerResult,
+    normalize_references,
     IMAMessage,
     MessageType,
     KnowledgeBaseMessage,
@@ -553,14 +554,12 @@ class IMAAPIClient:
                     media_id = item.get('id')
                     media_type = item.get('type')
                     title = item.get('title')
-                    if media_id is None or media_type is None or not title:
-                        continue
-
                     try:
                         medias.append(MediaInfo(
-                            id=str(media_id),
-                            type=int(media_type),
-                            title=str(title),
+                            id=str(media_id) if media_id is not None else None,
+                            type=int(media_type) if media_type is not None else None,
+                            title=str(title) if title is not None else None,
+                            jump_url=item.get('jump_url') or item.get('jumpUrl'),
                             subtitle=item.get('subtitle'),
                             introduction=item.get('introduction') or item.get('description'),
                             publisher=item.get('publisher'),
@@ -1034,6 +1033,13 @@ class IMAAPIClient:
     ) -> AnswerResult:
         """返回完整/部分/失败终态；仅在未收到回答的瞬态故障上重试。"""
         deadline = time.monotonic() + timeout if timeout is not None else None
+        reference_messages: List[IMAMessage] = []
+        last_messages: List[IMAMessage] = []
+
+        def finalize(result: AnswerResult) -> AnswerResult:
+            # 重试可以替换回答，但不能抹掉已经解析到的来源。
+            result.references = normalize_references(reference_messages)
+            return result
 
         async def within_deadline(awaitable):
             if deadline is None:
@@ -1041,14 +1047,19 @@ class IMAAPIClient:
             return await asyncio.wait_for(awaitable, max(0, deadline - time.monotonic()))
 
         async def attempt_request() -> AnswerResult:
+            nonlocal last_messages
             messages: List[IMAMessage] = []
+            last_messages = messages
             gen = None
             try:
                 session_id = await within_deadline(self.init_session(knowledge_base_id=knowledge_base_id))
                 gen = self.ask_question(question, session_id=session_id)
                 while True:
                     try:
-                        messages.append(await within_deadline(gen.__anext__()))
+                        message = await within_deadline(gen.__anext__())
+                        messages.append(message)
+                        if isinstance(message, KnowledgeBaseMessage):
+                            reference_messages.append(message)
                     except StopAsyncIteration:
                         break
             except Exception as exc:
@@ -1101,15 +1112,15 @@ class IMAAPIClient:
                 for code3_retry_used in range(3):
                     result = await request_with_retry()
                     if result.status == "partial" or not self._is_code3_only_response(result.messages):
-                        return result
+                        return finalize(result)
                     if code3_retry_used >= 2:
-                        return result
+                        return finalize(result)
                     delay = min(4.0 * (2 ** code3_retry_used), 16.0) + random.uniform(0.2, 0.8)
                     await within_deadline(asyncio.sleep(delay))
                 raise ValueError("Code=3 重试耗尽")
             except Exception as exc:
                 logger.error("问答失败", error_type=type(exc).__name__, question_length=len(question))
-                return self._interrupted_result([], exc)
+                return finalize(self._interrupted_result(last_messages, exc))
 
     def _extract_text_content(self, messages: List[IMAMessage]) -> str:
         """从消息列表中提取文本内容 - 仅提取文本类型的消息"""

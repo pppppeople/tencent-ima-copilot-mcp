@@ -124,6 +124,7 @@ def _answer_tool_result(result: AnswerResult, content: list[TextContent]) -> Ans
             "truncated": result.truncated,
             "error_category": result.error_category,
             "error": result.error,
+            "references": [reference.model_dump() for reference in result.references],
         },
     )
 
