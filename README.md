@@ -171,6 +171,31 @@ npx @modelcontextprotocol/inspector
 
 ## 可用的 MCP 工具
 
+### 本地知识库配置自检（无需启动服务）
+
+```bash
+python query_ima.py --check-config
+python query_ima.py --check-config --kb kb-example
+# 指定认证文件，也可使用安装后的 ima-query --check-config
+IMA_ENV_FILE="$HOME/.claude/ima/.env" python query_ima.py --check-config
+```
+
+自检仅检查本地输入：认证文件是否存在、可读且为有效 UTF-8 dotenv 文件，
+`IMA_X_IMA_COOKIE`、`IMA_X_IMA_BKN` 是否非空，是否配置知识库，以及指定的
+`--kb` 是否属于生效列表。环境变量覆盖文件同名配置，兼容知识库别名；多知识库列表
+优先于单知识库。未指定 `--kb` 时只检查配置列表，不要求从多个知识库中选择一个。
+
+默认读取 `~/.claude/ima/.env`，不自动读取工作目录 `.env`；如需检查其他文件须显式
+设置 `IMA_ENV_FILE`。默认文件缺失时允许仅使用完整环境变量；显式指定的文件缺失、
+不可读或格式错误均报错。日志目录不是本地自检的必需路径，自检不创建目录或文件，
+不修改认证配置、不生成认证参数、不初始化 MCP 客户端、不发起任何 HTTP 请求。
+输出为 JSON，成功退出码为 `0`，配置错误为 `1`，`errors` 给出字段或路径选项的错误说明，
+不输出凭证原文。该检查不能验证登录态有效性、知识库远端权限或服务连通性。
+正常问答仍须提供 `question`，用法保持 `python query_ima.py "问题" [--kb ID]`。
+
+离线覆盖见 `tests/test_check_config.py`：使用假凭证和隔离 home，拦截客户端及网络调用，
+检查退出码、错误脱敏、环境变量与文件不被修改；执行 `python -m pytest -q`。
+
 ### 1. `ask`
 
 向腾讯 IMA 知识库询问任何问题
@@ -268,7 +293,7 @@ git diff --check
 
 - 单知识库模式（兼容旧逻辑）：配置 `IMA_KNOWLEDGE_BASE_ID`（或 `knowledgeBaseId`），使用 `ask` 或 `ask_with_kb` 均可。
 - 多知识库模式：配置 `IMA_KNOWLEDGE_BASE_IDS`（或 `knowledgeBaseIds`，逗号分隔），必须使用 `ask_with_kb`。
-- 同时配置两者时：优先使用 `IMA_KNOWLEDGE_BASE_ID`（单知识库模式）。
+- 同时配置两者时：优先使用非空的 `IMA_KNOWLEDGE_BASE_IDS` 列表（与配置读取器实际行为一致）；单值字段内逗号分隔的多个 ID 也按多知识库模式处理。
 - 启动强校验：若 `IMA_KNOWLEDGE_BASE_ID` 与 `IMA_KNOWLEDGE_BASE_IDS` 都未配置，服务将直接退出。
 
 ### 从旧版本迁移
