@@ -244,7 +244,7 @@ knowledge_base_id: "7305806844290061"
 - MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error`、`references`（与 `AnswerResult.references` 相同）；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
 - `query_ima.py` / `ima-query` 从结构化状态及 MCP 错误标志判断 `ok`，不再猜测 `[ERROR]` 文本前缀；缺少结果契约时不报成功。JSON 输出保留 `question`、`answer`、`status`、`truncated`、`error_category` 等旧字段，新增 `references`（旧服务未提供时为 `[]`）；部分/失败时 `ok=false`，退出码为 2；调用异常退出码为 1。更新消费方时需配套更新 MCP 服务端，旧服务的无结构化结果不视为完整成功。
 
-合成回归位于 `tests/test_stream_results.py` 和 `tests/test_mcp_results.py`，覆盖单次消费、完整性、重试及内存 MCP→CLI 契约，不联系真实 IMA、不启动服务。开发验证：
+合成回归位于 `tests/test_stream_results.py` 和 `tests/test_mcp_results.py`，覆盖单次消费、完整性、重试及内存 MCP→CLI 契约。`tests/test_qa_replay.py` 补充一条端到端离线回放：只替换 aiohttp HTTP 请求边界，运行真实的凭证刷新、会话初始化、两次 Code=3 退避及问答流程，最终通过内存 FastMCP 客户端检查回答、来源和结构化结果契约，并核对请求顺序、知识库与会话传递。测试使用隔离环境和假凭证，在 DNS/socket 层阻断网络；注入等待函数记录退避时间，不真实等待，也不重复流解析或结果映射的分支用例。回放响应是合成样本，通过不代表真实 IMA 接入验证。以上测试均不联系真实 IMA、不启动服务。开发验证：
 
 ```bash
 python -m pytest -q
