@@ -137,6 +137,9 @@ async def query(question: str, knowledge_base_id: str | None = None) -> dict[str
         "ok": ok, "question": question, "answer": text,
         "status": status, "truncated": bool(structured.get("truncated", False)),
         "error_category": structured.get("error_category"),
+        "retryable": structured.get("retryable") is True,
+        "recovery_action": structured.get("recovery_action"),
+        "suggested_action": structured.get("suggested_action"),
         "references": structured.get("references", []),
     }
     if not ok:

@@ -98,6 +98,9 @@ async def test_mcp_protocol_preserves_completeness_and_text(
     assert result.structured_content == {
         "ok": status == "complete", "status": status, "truncated": status == "partial",
         "error_category": category, "error": parsed.error,
+        "retryable": False,
+        "recovery_action": {"complete": None, "partial": "review_partial", "failed": "inspect_response"}[status],
+        "suggested_action": parsed.suggested_action,
         "references": [
             {"title": "合成资料", "source_id": source_id, "url": None, "order": order}
             for order, source_id in enumerate(expected_ids, 1)
@@ -115,6 +118,7 @@ async def test_mcp_protocol_preserves_completeness_and_text(
     elif status == "partial":
         assert "第一行\n\n第二行。" in result.content[0].text
         assert "截断" in result.content[0].text and category in result.content[0].text
+        assert "请重试" not in result.content[0].text
     else:
         assert [item.text for item in result.content] == ["合成失败"]
 
@@ -140,9 +144,65 @@ async def test_validation_errors_use_mcp_error_flag(server, params):
         result = await client.call_tool("ask_with_kb", params, raise_on_error=False)
     assert result.is_error and result.structured_content["status"] == "failed"
     assert result.structured_content["error_category"] == "validation"
+    assert result.structured_content["retryable"] is False
+    assert result.structured_content["recovery_action"] == "correct_request"
     assert result.structured_content["references"] == []
     assert result.structured_content["reference_count"] == 0
     assert result.structured_content["reference_status"] == "absent"
+
+
+async def test_configuration_error_includes_recovery_advice(server):
+    server.ensure_client_ready.return_value = False
+    async with Client(server.mcp) as client:
+        result = await client.call_tool("ask", {"question": "test"}, raise_on_error=False)
+    assert result.is_error and result.structured_content["error_category"] == "configuration"
+    assert result.structured_content["retryable"] is False
+    assert result.structured_content["recovery_action"] == "check_configuration"
+
+
+@pytest.mark.parametrize("status, category, retryable, action", [
+    ("complete", None, False, None),
+    ("partial", "timeout", False, "review_partial"),
+    ("partial", "authentication", False, "review_partial"),
+    ("failed", "authentication", False, "reauthenticate_manually"),
+    ("failed", "timeout", True, "retry_once_after_backoff"),
+    ("failed", "payload", True, "retry_once_after_backoff"),
+    ("failed", "network", True, "retry_once_after_backoff"),
+    ("failed", "parse", False, "inspect_parse_diagnostics"),
+    ("failed", "response", False, "inspect_response"),
+    ("failed", "api", False, "inspect_api_error"),
+    ("failed", "validation", False, "correct_request"),
+    ("failed", "configuration", False, "check_configuration"),
+    ("failed", "future-secret-category", False, "inspect_error"),
+    ("failed", None, False, "inspect_error"),
+])
+async def test_recovery_advice_table_reaches_cli(server, monkeypatch, status, category, retryable, action):
+    parsed = answer(status, category, with_text=status != "failed")
+    if status != "complete":
+        parsed.error = "synthetic-credential-in-error"
+    ask = AsyncMock(return_value=parsed)
+    refresh = AsyncMock(side_effect=AssertionError("recovery advice must not refresh authentication"))
+    monkeypatch.setattr(server.ima_client, "ask_question_complete", ask)
+    monkeypatch.setattr(server.ima_client, "refresh_token", refresh)
+    monkeypatch.setattr(query_ima, "mcp_transport", lambda url: server.mcp)
+
+    payload = await query_ima.query("test")
+    ask.assert_awaited_once()
+    refresh.assert_not_awaited()
+
+    fields = {"retryable", "recovery_action", "suggested_action"}
+    advice = {field: payload[field] for field in fields}
+    assert advice == parsed.model_dump(include=fields)
+    assert advice["retryable"] is retryable
+    assert advice["recovery_action"] == action
+    hint = advice["suggested_action"]
+    if status == "complete":
+        assert hint is None
+    else:
+        assert hint and "synthetic-credential-in-error" not in hint
+        assert "future-secret-category" not in hint
+        assert "test-cookie" not in hint and "test-bkn" not in hint
+        assert ("最多重试一次" in hint) is retryable
 
 
 @pytest.mark.parametrize("tool, params", [
@@ -223,7 +283,10 @@ async def test_query_does_not_infer_success_or_failure_from_text_prefix(monkeypa
 
     monkeypatch.setattr(query_ima, "Client", FakeClient)
     assert (await query_ima.query("test"))["ok"] is True
-    result.structured_content = None
-    payload = await query_ima.query("test")
-    assert payload["ok"] is False and payload["status"] == "failed"
-    assert payload["references"] == []
+    for structured in (None, {"status": "failed", "error_category": "network"}):
+        result.structured_content = structured
+        payload = await query_ima.query("test")
+        assert payload["ok"] is False and payload["status"] == "failed"
+        assert payload["references"] == []
+        assert payload["retryable"] is False
+        assert payload["recovery_action"] is None and payload["suggested_action"] is None

@@ -251,6 +251,27 @@ knowledge_base_id: "7305806844290061"
 - MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error`、`references`、`reference_count`、`reference_status`；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
 - `query_ima.py` / `ima-query` 从结构化状态及 MCP 错误标志判断 `ok`，不再猜测 `[ERROR]` 文本前缀；缺少结果契约时不报成功。JSON 输出保留 `question`、`answer`、`status`、`truncated`、`error_category` 等旧字段，新增 `references`（旧服务未提供时为 `[]`）；部分/失败时 `ok=false`，退出码为 2；调用异常退出码为 1。更新消费方时需配套更新 MCP 服务端，旧服务的无结构化结果不视为完整成功。
 
+#### 错误恢复建议
+
+`AnswerResult`、两个问答工具的 `structuredContent` 和 CLI 问答结果 JSON 都提供 `retryable`（布尔值）、`recovery_action`（固定动作标识或 `null`）与 `suggested_action`（说明或 `null`）。建议由问答终态和错误类别决定，说明使用固定文案，不带凭证或异常原文。现有内部重试与认证流程照常运行，生成建议本身不会发起请求或更新认证。旧服务和框架在工具执行前拒绝的参数错误可能缺少这些字段，CLI 按 `false` / `null` / `null` 处理。
+
+| 结果 | `retryable` | `recovery_action` | 建议 |
+| --- | --- | --- | --- |
+| `complete` | `false` | `null` | 无 |
+| `partial`（任意类别） | `false` | `review_partial` | 保留并核对已有回答和引用 |
+| `failed` / `authentication` | `false` | `reauthenticate_manually` | 由操作者重新登录 IMA 并检查本地认证配置 |
+| `failed` / `timeout` | `true` | `retry_once_after_backoff` | 退避后最多再试一次，原预算偏短时可调高至 300 秒 |
+| `failed` / `payload` | `true` | `retry_once_after_backoff` | 退避后最多再试一次，仍收到不完整载荷则检查连接和服务状态 |
+| `failed` / `network` | `true` | `retry_once_after_backoff` | 检查网络连通性，恢复后退避并最多再试一次 |
+| `failed` / `parse` | `false` | `inspect_parse_diagnostics` | 检查响应格式和可用的 SSE 解析诊断 |
+| `failed` / `response` | `false` | `inspect_response` | 检查服务状态和未返回有效正文的原因 |
+| `failed` / `api` | `false` | `inspect_api_error` | 根据 IMA 错误码和服务状态排查，含内部重试耗尽后返回的 `Code=3` |
+| `failed` / `validation` | `false` | `correct_request` | 核对问题、知识库 ID 和调用参数，修正请求 |
+| `failed` / `configuration` | `false` | `check_configuration` | 在服务所在环境运行 `ima-query --check-config` |
+| `failed` / 未知或缺少类别 | `false` | `inspect_error` | 检查服务日志中的失败原因 |
+
+调用方若采纳 `retry_once_after_backoff`，同一原始请求在现有内部重试之外最多补发一次。补发结果即使再次返回该标识，也不能重置这一次的额度。
+
 合成回归位于 `tests/test_stream_results.py` 和 `tests/test_mcp_results.py`，覆盖单次消费、完整性、重试及内存 MCP→CLI 契约。`tests/test_qa_replay.py` 补充一条端到端离线回放：只替换 aiohttp HTTP 请求边界，运行真实的凭证刷新、会话初始化、两次 Code=3 退避及问答流程，最终通过内存 FastMCP 客户端检查回答、来源和结构化结果契约，并核对请求顺序、知识库与会话传递。测试使用隔离环境和假凭证，在 DNS/socket 层阻断网络；注入等待函数记录退避时间，不真实等待，也不重复流解析或结果映射的分支用例。回放响应是合成样本，通过不代表真实 IMA 接入验证。以上测试均不联系真实 IMA、不启动服务。开发验证：
 
 ```bash

@@ -3,7 +3,7 @@
 """
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, NamedTuple, Optional
 
 from pydantic import (
     BaseModel,
@@ -126,6 +126,48 @@ class SSEParseDiagnostics(BaseModel):
     last_event: Optional[Literal["invalid_json", "invalid_frame", "invalid_utf8"]] = None
 
 
+class _RecoveryAdvice(NamedTuple):
+    retryable: bool
+    recovery_action: Optional[str]
+    suggested_action: Optional[str]
+
+
+_RECOVERY_BY_STATUS = {
+    "complete": _RecoveryAdvice(False, None, None),
+    "partial": _RecoveryAdvice(False, "review_partial", "保留并核对已有回答和引用。"),
+}
+_RECOVERY_BY_CATEGORY = {
+    "authentication": _RecoveryAdvice(
+        False, "reauthenticate_manually", "请操作者在 IMA 重新登录并检查本地认证配置。",
+    ),
+    "timeout": _RecoveryAdvice(
+        True, "retry_once_after_backoff", "等待后最多重试一次。若原超时预算偏短，可调高至不超过 300 秒。",
+    ),
+    "payload": _RecoveryAdvice(
+        True, "retry_once_after_backoff", "等待后最多重试一次。若仍收到不完整载荷，请检查连接和服务状态。",
+    ),
+    "network": _RecoveryAdvice(
+        True, "retry_once_after_backoff", "检查网络连通性，恢复后等待并最多重试一次。",
+    ),
+    "parse": _RecoveryAdvice(
+        False, "inspect_parse_diagnostics", "检查响应格式和可用的 SSE 解析诊断。",
+    ),
+    "response": _RecoveryAdvice(
+        False, "inspect_response", "检查服务状态和未返回有效正文的原因。",
+    ),
+    "api": _RecoveryAdvice(
+        False, "inspect_api_error", "查看 IMA 错误码及服务状态，按错误码排查。",
+    ),
+    "validation": _RecoveryAdvice(
+        False, "correct_request", "核对问题、知识库 ID 和调用参数，修正请求。",
+    ),
+    "configuration": _RecoveryAdvice(
+        False, "check_configuration", "运行 ima-query --check-config，检查本地服务配置。",
+    ),
+}
+_UNKNOWN_RECOVERY = _RecoveryAdvice(False, "inspect_error", "检查服务日志中的失败原因。")
+
+
 class AnswerResult(BaseModel):
     """一次问答的终态；部分回答不可作为完整成功交付。"""
     status: Literal["complete", "partial", "failed"]
@@ -135,6 +177,28 @@ class AnswerResult(BaseModel):
     error_category: Optional[str] = None
     error: Optional[str] = None
     diagnostics: Optional[SSEParseDiagnostics] = None
+
+    @property
+    def _recovery_advice(self) -> _RecoveryAdvice:
+        # 完整和部分回答优先按状态处理。建议与内部重试策略独立。
+        if self.status in _RECOVERY_BY_STATUS:
+            return _RECOVERY_BY_STATUS[self.status]
+        return _RECOVERY_BY_CATEGORY.get(self.error_category or "", _UNKNOWN_RECOVERY)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def retryable(self) -> bool:
+        return self._recovery_advice.retryable
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def recovery_action(self) -> Optional[str]:
+        return self._recovery_advice.recovery_action
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def suggested_action(self) -> Optional[str]:
+        return self._recovery_advice.suggested_action
 
     @computed_field  # type: ignore[prop-decorator]
     @property

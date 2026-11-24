@@ -126,6 +126,9 @@ def _answer_tool_result(result: AnswerResult, content: list[TextContent]) -> Ans
         "truncated": result.truncated,
         "error_category": result.error_category,
         "error": result.error,
+        "retryable": result.retryable,
+        "recovery_action": result.recovery_action,
+        "suggested_action": result.suggested_action,
         "references": [reference.model_dump() for reference in result.references],
         "reference_count": result.reference_count,
         "reference_status": result.reference_status,
@@ -158,7 +161,7 @@ async def _ask_with_target_kb(
         if result.status == "failed":
             return _answer_tool_result(result, [TextContent(type="text", text=result.error or "询问失败")])
         if result.status == "partial":
-            response += f"\n\n[截断] 回答未完整接收（{result.error_category}），请重试。"
+            response += f"\n\n[截断] 回答未完整接收（{result.error_category}）。"
         content = [TextContent(type="text", text=response)]
 
         # 完整回答沿用原有文本及参考资料格式。

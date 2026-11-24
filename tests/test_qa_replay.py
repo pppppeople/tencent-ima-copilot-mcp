@@ -208,6 +208,9 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
             "truncated": False,
             "error_category": None,
             "error": None,
+            "retryable": False,
+            "recovery_action": None,
+            "suggested_action": None,
             "references": [
                 {
                     "title": "合成来源",
