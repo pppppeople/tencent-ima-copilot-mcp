@@ -33,6 +33,7 @@ from tenacity import (
 from .models import (
     IMAConfig,
     AnswerResult,
+    SSEParseDiagnostics,
     normalize_references,
     IMAMessage,
     MessageType,
@@ -63,6 +64,10 @@ class AuthenticationError(ValueError):
 
 class StreamParseError(ValueError):
     """响应包含无法解析的数据帧。"""
+
+    def __init__(self, message: str, diagnostics: Optional[SSEParseDiagnostics] = None):
+        super().__init__(message)
+        self.diagnostics = diagnostics
 
 
 class IMAAPIClient:
@@ -651,25 +656,32 @@ class IMAAPIClient:
         attempt_index: int,
         question: Optional[str],
     ) -> AsyncGenerator[IMAMessage, None]:
-        """单次消费 SSE；完整缓冲仅用于诊断，不参与回放。"""
+        """单次消费 SSE，在当前消费过程中统计解析异常。"""
         buffer = ""
         full_response = ""
         message_count = 0
         parsed_message_count = 0
-        failed_parse_count = 0
+        diagnostics = SSEParseDiagnostics()
         stream_error: Optional[str] = None
         start_time = time.monotonic()
         decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
 
         def parse_line(line: str) -> Optional[IMAMessage]:
-            nonlocal failed_parse_count
             line = line.strip()
             if not line or line.startswith((":", "event:", "id:", "retry:")):
                 return None
+            if line in {"data:", "data: [DONE]", "data:[DONE]", "[DONE]"}:
+                return None
+            diagnostics.frames_total += 1
             try:
                 return self._parse_sse_message(line)
-            except (ValueError, KeyError, TypeError, AttributeError):
-                failed_parse_count += 1
+            except (
+                ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError
+            ) as exc:
+                diagnostics.frames_invalid += 1
+                diagnostics.last_event = (
+                    "invalid_json" if isinstance(exc, json.JSONDecodeError) else "invalid_frame"
+                )
                 return None
 
         try:
@@ -677,7 +689,8 @@ class IMAAPIClient:
                 message_count += 1
                 chunk_str = decoder.decode(chunk, final=False)
                 buffer += chunk_str
-                full_response += chunk_str
+                if self.raw_log_dir is not None and diagnostics.last_event is None:
+                    full_response += chunk_str
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
                     message = parse_line(line)
@@ -688,32 +701,42 @@ class IMAAPIClient:
             # EOF 也是合法的末行边界；异常退出时不解析未完成的数据帧。
             remaining = decoder.decode(b"", final=True)
             buffer += remaining
-            full_response += remaining
+            if self.raw_log_dir is not None and diagnostics.last_event is None:
+                full_response += remaining
             if buffer.strip():
                 message = parse_line(buffer)
                 if message:
                     parsed_message_count += 1
                     yield message
-            if failed_parse_count:
-                raise StreamParseError(f"SSE 含 {failed_parse_count} 个坏帧")
+            if diagnostics.frames_invalid:
+                raise StreamParseError("SSE 含无法解析的数据帧", diagnostics)
+        except UnicodeDecodeError:
+            diagnostics.last_event = "invalid_utf8"
+            raise StreamParseError("SSE UTF-8 解码失败", diagnostics) from None
         except Exception as exc:
             stream_error = type(exc).__name__
-            logger.warning("SSE 未完整结束", error_category=stream_error, trace_id=trace_id)
+            if not isinstance(exc, StreamParseError):
+                logger.warning("SSE 未完整结束", error_category=stream_error, trace_id=trace_id)
             raise
         finally:
             if not response.closed:
                 response.close()
-            self._persist_raw_response(
-                trace_id=trace_id,
-                attempt_index=attempt_index,
-                question=question,
-                full_response=full_response,
-                message_count=message_count,
-                parsed_message_count=parsed_message_count,
-                failed_parse_count=failed_parse_count,
-                elapsed_time=time.monotonic() - start_time,
-                stream_error=stream_error,
-            )
+            if diagnostics.last_event is not None:
+                logger.warning(
+                    "SSE 解析异常", trace_id=trace_id, diagnostics=diagnostics.model_dump()
+                )
+            else:
+                self._persist_raw_response(
+                    trace_id=trace_id,
+                    attempt_index=attempt_index,
+                    question=question,
+                    full_response=full_response,
+                    message_count=message_count,
+                    parsed_message_count=parsed_message_count,
+                    failed_parse_count=diagnostics.frames_invalid,
+                    elapsed_time=time.monotonic() - start_time,
+                    stream_error=stream_error,
+                )
         logger.info("SSE 处理完成", trace_id=trace_id, message_count=parsed_message_count)
 
     async def _process_response(
@@ -1023,6 +1046,7 @@ class IMAAPIClient:
             truncated=partial,
             error_category=self._error_category(exc),
             error="回答已截断，未完整接收" if partial else "未收到完整有效回答",
+            diagnostics=exc.diagnostics if isinstance(exc, StreamParseError) else None,
         )
 
     async def ask_question_complete(

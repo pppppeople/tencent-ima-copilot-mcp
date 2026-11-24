@@ -152,7 +152,7 @@ npx @modelcontextprotocol/inspector
 - 本地 `ima-query`/`query_ima.py` 会对 loopback MCP 地址绕过系统代理，避免 macOS 代理设置截获本机连接。
 - **私人运行目录**: `IMA_RUNTIME_DIR`，默认 `~/.claude/ima/`；日志不写入项目源码目录。
 - **日志文件**: `<IMA_RUNTIME_DIR>/logs/debug/ima_server_YYYYMMDD_HHMMSS.log`（Loguru 自动生成和管理）
-- **原始 SSE 日志**: `<IMA_RUNTIME_DIR>/logs/debug/raw/sse_*.log`（发生错误时自动保存）
+- **原始 SSE 日志**: `<IMA_RUNTIME_DIR>/logs/debug/raw/sse_*.log`（需显式启用。检测到 SSE 解析异常时仅记录下述安全诊断摘要）
 
 ## 自动生成文件的归属
 
@@ -160,7 +160,7 @@ npx @modelcontextprotocol/inspector
 | --- | --- | --- |
 | 私人认证配置 | `${IMA_ENV_FILE:-~/.claude/ima/.env}` | 登录态助手更新此文件，权限 `0600`；不是交付物 |
 | MCP 日志 | `${IMA_RUNTIME_DIR:-~/.claude/ima}/logs/debug/` | 时间批次日志与轮转由 Loguru 管理 |
-| 原始 SSE 错误日志 | `<IMA_RUNTIME_DIR>/logs/debug/raw/` | 仅启用原始日志时生成，不放源码或公开输出目录 |
+| 原始 SSE 错误日志 | `<IMA_RUNTIME_DIR>/logs/debug/raw/` | 仅启用原始日志且未检测到解析异常时生成，不放源码或公开输出目录 |
 | 登录态接收器日志 | `<IMA_RUNTIME_DIR>/logs/ima_auth_receiver.log` | 接收器自己的运行日志 |
 | 测试、覆盖率与开发环境 | `.pytest_cache/`、`.coverage`、`htmlcov/`、`.venv/` | 工具管理并忽略，不当作业务交付物 |
 
@@ -240,6 +240,7 @@ knowledge_base_id: "7305806844290061"
 - `references` 是规范化引用列表，每项含 `title`（标题）、`source_id`（原始 media ID）、`url`（原始 `jump_url`，SSE 也支持 `jumpUrl`）、`order`（从 1 开始的首次出现顺序）。缺失或空白字段为 `null`，无来源字段的空条目不输出；不生成标题、标识或链接。按非空 ID 优先、否则链接、再否则标题去重，保留首次条目的字段，不合并不同 ID 的同名来源；顺序与上游 `index` 无关。三种状态均保留已解析引用，包括只有引用的失败及无文本重试前的引用；重试后的回答不拼接先前回答。旧 `messages` 及格式化参考资料不去重、不改写。
 - `complete` 表示正常读到 EOF、收到有效回答文本且无 API 错误码；完整回答与参考资料的格式保持不变。当前兼容协议不强制要求 `[DONE]`，所以无法识别未报告传输错误的服务端提前 EOF。
 - 超时、载荷错误、网络断开、坏帧等发生后，已有文本返回 `partial`，`truncated=true`，文本明确附加“截断”提示并保留错误类别；没有可用文本则为 `failed`。部分回答不自动重发或拼接另一请求的回答。
+- SSE 解析异常按单条 HTTP 响应生成 `diagnostics`，写入服务日志。由该异常结束的问答也在 `AnswerResult` 和 MCP `structuredContent` 中提供摘要。`frames_total` 是已尝试解析的数据帧数，包含有效但不产生文本的帧，排除空行、注释、控制字段、空 `data:` 和 `[DONE]`。`frames_invalid` 是其中解析失败的帧数。`last_event` 是最近一次解析异常的固定分类，取值为 `invalid_json`、`invalid_frame` 或 `invalid_utf8`。UTF-8 解码失败的位置无法可靠划分为数据帧，因此只更新异常分类。摘要只包含这三个字段，无问题、回答、原始帧、Cookie、认证头或异常原文。检测到解析异常的响应即使启用了原始日志也不落盘。正常回答仍返回 `complete`，MCP 省略 `diagnostics`。
 - 刷新 Token 的网络异常继续抛给 Tenacity 重试，不转换为认证失败；明确认证失败不按网络错误重试。未收到文本的瞬态问答故障继续重试，`Code=3` 重试耗尽返回失败。总超时同时约束流读取和重试等待，静默流也会终止。
 - MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error`、`references`（与 `AnswerResult.references` 相同）；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
 - `query_ima.py` / `ima-query` 从结构化状态及 MCP 错误标志判断 `ok`，不再猜测 `[ERROR]` 文本前缀；缺少结果契约时不报成功。JSON 输出保留 `question`、`answer`、`status`、`truncated`、`error_category` 等旧字段，新增 `references`（旧服务未提供时为 `[]`）；部分/失败时 `ok=false`，退出码为 2；调用异常退出码为 1。更新消费方时需配套更新 MCP 服务端，旧服务的无结构化结果不视为完整成功。

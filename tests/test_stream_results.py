@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
+from loguru import logger
 from tenacity import wait_none
 
 from src.ima_client import AuthenticationError, IMAAPIClient, StreamParseError
@@ -120,15 +121,83 @@ async def test_bad_frame_is_explicit_partial_without_replay(client, monkeypatch,
 
 async def test_only_bad_frames_fail_explicitly(client):
     response = Response([b'data: {broken}'])
-    with pytest.raises(StreamParseError):
+    with pytest.raises(StreamParseError) as error:
         await collect(client, response)
+    assert error.value.diagnostics.model_dump() == {
+        "frames_total": 1, "frames_invalid": 1, "last_event": "invalid_json",
+    }
     assert response.iterations == 1 and response.closed
 
 
-async def test_sse_control_fields_and_done_are_not_bad_frames(client):
-    response = Response([b': keepalive\nevent: update\nid: 1\nretry: 10\n' + sse(text_frame("ok")) + b'data: [DONE]'])
-    messages = await collect(client, response)
-    assert client._extract_text_content(messages) == "ok"
+async def test_sse_control_fields_and_done_keep_answer_complete(client, monkeypatch):
+    response = Response([
+        b': keepalive\nevent: update\nid: 1\nretry: 10\ndata:\n'
+        + sse({"Type": "loading"}, text_frame("ok"))
+        + b'data: [DONE]'
+    ])
+    post = attach_response(client, monkeypatch, response)
+    result = await client.ask_question_complete("test")
+    assert result.status == "complete" and not result.truncated
+    assert result.diagnostics is None
+    assert client._extract_text_content(result.messages) == "ok"
+    assert response.iterations == 1 and response.json_reads == 0 and post.await_count == 1
+
+
+async def test_sse_parse_summary_is_safe_even_with_raw_logging_enabled(
+    client, monkeypatch, tmp_path
+):
+    raw_dir = tmp_path / "raw"
+    client = IMAAPIClient(client.config.model_copy(update={
+        "enable_raw_logging": True, "raw_log_dir": str(raw_dir), "raw_log_on_success": True,
+    }))
+    question = "synthetic-question-body"
+    first_answer = "synthetic-answer-start"
+    last_answer = "synthetic-answer-end"
+    auth_header = "Authorization: Bearer synthetic-auth-header"
+    cookie_header = "Cookie: synthetic-response-cookie"
+    malformed_json = f'data: {{"unfinished":"{cookie_header}\n\n'.encode()
+    wire = (
+        b': keepalive\nevent: synthetic-untrusted-event\nid: 1\nretry: 10\ndata:\n'
+        + sse(text_frame(first_answer), {"Type": "loading"})
+        + malformed_json
+        + sse({"type": "knowledgeBase", "medias": auth_header}, text_frame(last_answer))
+        + b'data: [DONE]'
+    )
+    response = Response([wire[:47], wire[47:]])
+    post = attach_response(client, monkeypatch, response)
+    logs = []
+    sink_id = logger.add(logs.append, format="{message} {extra}", diagnose=False)
+    try:
+        result = await client.ask_question_complete(question)
+    finally:
+        logger.remove(sink_id)
+
+    assert result.status == "partial" and result.truncated and result.error_category == "parse"
+    assert client._extract_text_content(result.messages) == first_answer + last_answer
+    summary = result.diagnostics.model_dump()
+    assert summary == {"frames_total": 5, "frames_invalid": 2, "last_event": "invalid_frame"}
+    summary_logs = [entry for entry in logs if entry.record["message"] == "SSE 解析异常"]
+    assert len(summary_logs) == 1 and summary_logs[0].record["extra"]["diagnostics"] == summary
+    output = json.dumps(summary) + result.error + "".join(logs)
+    for sensitive in (
+        question, first_answer, last_answer, auth_header, cookie_header,
+        "test-cookie", "test-bkn", "synthetic-untrusted-event",
+    ):
+        assert sensitive not in output
+    assert not list(raw_dir.iterdir())
+    assert response.iterations == 1 and response.json_reads == 0 and post.await_count == 1
+
+
+@pytest.mark.parametrize("invalid_bytes", [b"\xff", b"\xe4"])
+async def test_sse_utf8_failure_has_safe_summary(client, monkeypatch, invalid_bytes):
+    response = Response([sse(text_frame("已收到")), invalid_bytes])
+    post = attach_response(client, monkeypatch, response)
+    result = await client.ask_question_complete("test")
+    assert result.status == "partial" and result.error_category == "parse"
+    assert result.diagnostics.model_dump() == {
+        "frames_total": 1, "frames_invalid": 0, "last_event": "invalid_utf8",
+    }
+    assert response.iterations == 1 and response.json_reads == 0 and post.await_count == 1
 
 
 async def test_json_legacy_answer_and_reference_have_one_entrypoint(client, monkeypatch):

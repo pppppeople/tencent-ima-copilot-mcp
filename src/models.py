@@ -109,6 +109,14 @@ def normalize_references(messages: List[IMAMessage]) -> List[AnswerReference]:
     return references
 
 
+class SSEParseDiagnostics(BaseModel):
+    """一条 SSE 响应中的解析计数及最近一次解析异常的分类。"""
+
+    frames_total: int = 0
+    frames_invalid: int = 0
+    last_event: Optional[Literal["invalid_json", "invalid_frame", "invalid_utf8"]] = None
+
+
 class AnswerResult(BaseModel):
     """一次问答的终态；部分回答不可作为完整成功交付。"""
     status: Literal["complete", "partial", "failed"]
@@ -117,6 +125,7 @@ class AnswerResult(BaseModel):
     truncated: bool = False
     error_category: Optional[str] = None
     error: Optional[str] = None
+    diagnostics: Optional[SSEParseDiagnostics] = None
 
     @model_validator(mode="after")
     def collect_references(self) -> "AnswerResult":

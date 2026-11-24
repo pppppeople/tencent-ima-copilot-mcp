@@ -116,17 +116,17 @@ class AnswerToolResult(ToolResult):
 
 
 def _answer_tool_result(result: AnswerResult, content: list[TextContent]) -> AnswerToolResult:
-    return AnswerToolResult(
-        content=content,
-        structured_content={
-            "ok": result.status == "complete",
-            "status": result.status,
-            "truncated": result.truncated,
-            "error_category": result.error_category,
-            "error": result.error,
-            "references": [reference.model_dump() for reference in result.references],
-        },
-    )
+    structured_content = {
+        "ok": result.status == "complete",
+        "status": result.status,
+        "truncated": result.truncated,
+        "error_category": result.error_category,
+        "error": result.error,
+        "references": [reference.model_dump() for reference in result.references],
+    }
+    if result.diagnostics is not None:
+        structured_content["diagnostics"] = result.diagnostics.model_dump()
+    return AnswerToolResult(content=content, structured_content=structured_content)
 
 
 def _failed_answer(error: str, category: str) -> AnswerToolResult:

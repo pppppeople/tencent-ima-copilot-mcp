@@ -9,7 +9,15 @@ from fastmcp import Client
 
 import query_ima
 from src.ima_client import IMAAPIClient
-from src.models import AnswerResult, IMAConfig, KnowledgeBaseMessage, MediaInfo, MessageType, TextMessage
+from src.models import (
+    AnswerResult,
+    IMAConfig,
+    KnowledgeBaseMessage,
+    MediaInfo,
+    MessageType,
+    SSEParseDiagnostics,
+    TextMessage,
+)
 
 
 @pytest.fixture
@@ -65,6 +73,21 @@ async def test_mcp_protocol_preserves_completeness_and_text(server, monkeypatch,
     elif status == "partial":
         assert "第一行\n\n第二行。" in result.content[0].text
         assert "截断" in result.content[0].text and category in result.content[0].text
+
+
+@pytest.mark.parametrize("status", ["partial", "failed"])
+async def test_mcp_returns_sse_parse_diagnostics(server, monkeypatch, status):
+    parsed = answer(status, "parse")
+    parsed.diagnostics = SSEParseDiagnostics(
+        frames_total=2, frames_invalid=1, last_event="invalid_json"
+    )
+    monkeypatch.setattr(server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
+    async with Client(server.mcp) as client:
+        result = await client.call_tool("ask", {"question": "test"}, raise_on_error=False)
+    assert result.is_error and result.structured_content["status"] == status
+    assert result.structured_content["diagnostics"] == {
+        "frames_total": 2, "frames_invalid": 1, "last_event": "invalid_json",
+    }
 
 
 @pytest.mark.parametrize("params", [{"question": "", "knowledge_base_id": "test-kb"}, {"question": "test", "knowledge_base_id": "disallowed"}])
