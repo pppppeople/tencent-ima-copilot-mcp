@@ -235,6 +235,7 @@ knowledge_base_id: "7305806844290061"
 
 ### 问答结果与流消费契约
 
+- 直接调用 `IMAAPIClient.ask_question(question, session_id=...)` 复用会话时，如果正常读完的 SSE 或 JSON 问答响应没有回答文本，且返回已有的会话失效信号（`41`、`110031`、`token session expired`、`会话已过期`），客户端用现有 `init_session()` 按配置的默认知识库重建一次，用新会话重试同一问题一次。同一个客户端内重叠复用同一旧会话的请求共享重建结果，调用结束后释放这份内存状态。已经收到回答文本、认证失败、传输失败及其他错误均不触发重建。省略 `session_id` 的调用和 `ask_question_complete()` 沿用各自的新会话流程。
 - 一个 HTTP 响应按 `Content-Type` 只选择一次 JSON 或 SSE 解析。SSE 增量消费，支持旧文本格式、引用、跨块 UTF-8 及无末尾换行；不再按 chunk 数重放整段响应。坏帧局部跳过后仍解析后续帧，但最终显式标为解析异常，不能报完整成功。
 - `ask_question_complete()` 返回 `AnswerResult`（原先为消息列表）：`status` 为 `complete` / `partial` / `failed`，另含 `messages`、`references`、`truncated`、`error_category`、`error`。旧文本/参考资料提取函数继续接收 `result.messages`；需要可追溯来源时读取 `result.references`。
 - `references` 是规范化引用列表，每项含 `title`（标题）、`source_id`（原始 media ID）、`url`（原始 `jump_url`，SSE 也支持 `jumpUrl`）、`order`（从 1 开始的首次出现顺序）。缺失或空白字段为 `null`，无来源字段的空条目不输出；不生成标题、标识或链接。按非空 ID 优先、否则链接、再否则标题去重，保留首次条目的字段，不合并不同 ID 的同名来源；顺序与上游 `index` 无关。三种状态均保留已解析引用，包括只有引用的失败及无文本重试前的引用；重试后的回答不拼接先前回答。旧 `messages` 及格式化参考资料不去重、不改写。

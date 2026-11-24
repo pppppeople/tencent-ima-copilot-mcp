@@ -12,6 +12,7 @@ import string
 import time
 import traceback
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional
@@ -62,6 +63,16 @@ class AuthenticationError(ValueError):
     """不可重试的认证异常"""
 
 
+class _SessionExpiredMessage(IMAMessage):
+    """问答接口返回的可识别会话失效信号。"""
+
+
+@dataclass
+class _SessionReuse:
+    users: int = 0
+    rebuild: Optional[asyncio.Task[str]] = None
+
+
 class StreamParseError(ValueError):
     """响应包含无法解析的数据帧。"""
 
@@ -84,6 +95,7 @@ class IMAAPIClient:
         self._token_lock = asyncio.Lock()  # 保护 token 刷新过程
         self._last_auth_error: Optional[str] = None
         self._ask_semaphore = asyncio.Semaphore(max(1, getattr(self.config, "ask_concurrency_limit", 1)))
+        self._active_session_reuses: Dict[str, _SessionReuse] = {}
 
         if getattr(self.config, "enable_raw_logging", False):
             raw_dir_value = getattr(self.config, "raw_log_dir", None)
@@ -506,7 +518,9 @@ class IMAAPIClient:
             device_info=device_info
         )
 
-    def _parse_sse_message(self, line: str) -> Optional[IMAMessage]:
+    def _parse_sse_message(
+        self, line: str, *, identify_session_expiry: bool = False
+    ) -> Optional[IMAMessage]:
         """解析 SSE 消息"""
         try:
             if line.startswith('data: '):
@@ -636,11 +650,17 @@ class IMAAPIClient:
 
             # Preserve API error codes for the existing retry/auth logic, but
             # ignore successful metadata frames that do not carry user text.
+            expired = identify_session_expiry and self._is_qa_session_expired(json_data)
             if 'Code' in json_data or 'code' in json_data:
-                return IMAMessage(
+                message_class = _SessionExpiredMessage if expired else IMAMessage
+                return message_class(
                     type=MessageType.SYSTEM,
                     content=str(json_data),
                     raw=data,
+                )
+            if expired:
+                return _SessionExpiredMessage(
+                    type=MessageType.SYSTEM, content="IMA 会话已过期"
                 )
 
             return None
@@ -655,6 +675,7 @@ class IMAAPIClient:
         trace_id: str,
         attempt_index: int,
         question: Optional[str],
+        identify_session_expiry: bool = False,
     ) -> AsyncGenerator[IMAMessage, None]:
         """单次消费 SSE，在当前消费过程中统计解析异常。"""
         buffer = ""
@@ -674,7 +695,9 @@ class IMAAPIClient:
                 return None
             diagnostics.frames_total += 1
             try:
-                return self._parse_sse_message(line)
+                return self._parse_sse_message(
+                    line, identify_session_expiry=identify_session_expiry
+                )
             except (
                 ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError
             ) as exc:
@@ -740,13 +763,22 @@ class IMAAPIClient:
         logger.info("SSE 处理完成", trace_id=trace_id, message_count=parsed_message_count)
 
     async def _process_response(
-        self, response: aiohttp.ClientResponse, *, trace_id: str, question: str
+        self,
+        response: aiohttp.ClientResponse,
+        *,
+        trace_id: str,
+        question: str,
+        identify_session_expiry: bool = False,
     ) -> AsyncGenerator[IMAMessage, None]:
         """根据响应类型在入口选择 JSON 或 SSE，绝不回退重读。"""
         content_type = response.headers.get("content-type", "").lower().split(";", 1)[0].strip()
         if content_type == "text/event-stream":
             async for message in self._process_sse_stream(
-                response, trace_id=trace_id, attempt_index=0, question=question
+                response,
+                trace_id=trace_id,
+                attempt_index=0,
+                question=question,
+                identify_session_expiry=identify_session_expiry,
             ):
                 yield message
         elif content_type == "application/json":
@@ -754,13 +786,20 @@ class IMAAPIClient:
             if not isinstance(data, dict):
                 raise StreamParseError("JSON 响应必须为对象")
             messages = self._extract_messages_from_response(data)
-            if messages and ("Code" in data or "code" in data):
-                messages.append(IMAMessage(
-                    type=MessageType.SYSTEM,
-                    content=str({"Code": data.get("Code", data.get("code"))}),
-                ))
-            if not messages:
-                message = self._parse_sse_message(json.dumps(data))
+            if messages:
+                expired = identify_session_expiry and self._is_qa_session_expired(data)
+                has_code = "Code" in data or "code" in data
+                if expired or has_code:
+                    message_class = _SessionExpiredMessage if expired else IMAMessage
+                    content = (
+                        str({"Code": data.get("Code", data.get("code"))})
+                        if has_code else "IMA 会话已过期"
+                    )
+                    messages.append(message_class(type=MessageType.SYSTEM, content=content))
+            else:
+                message = self._parse_sse_message(
+                    json.dumps(data), identify_session_expiry=identify_session_expiry
+                )
                 messages = [message] if message else []
             for message in messages:
                 yield message
@@ -911,7 +950,74 @@ class IMAAPIClient:
             logger.error(f"会话初始化异常: {e}")
             raise
 
-    async def ask_question(self, question: str, session_id: Optional[str] = None) -> AsyncGenerator[IMAMessage, None]:
+    async def ask_question(
+        self, question: str, session_id: Optional[str] = None
+    ) -> AsyncGenerator[IMAMessage, None]:
+        """流式问答，显式复用的会话可以在无回答时重建一次。"""
+        reuse = None
+        if session_id:
+            reuse = self._active_session_reuses.setdefault(session_id, _SessionReuse())
+            reuse.users += 1
+
+        try:
+            pending: List[IMAMessage] = []
+            has_answer = False
+            stream = self._ask_question_once(
+                question, session_id, identify_session_expiry=reuse is not None
+            )
+            try:
+                async for message in stream:
+                    has_answer = has_answer or (
+                        message.type == MessageType.TEXT and bool(message.content)
+                    )
+                    if pending or (
+                        not has_answer and isinstance(message, _SessionExpiredMessage)
+                    ):
+                        # 等到响应结束，避免重发同一响应中随后到达的回答。
+                        pending.append(message)
+                        if has_answer:
+                            for buffered in pending:
+                                yield buffered
+                            pending.clear()
+                    else:
+                        yield message
+            except Exception:
+                for buffered in pending:
+                    yield buffered
+                raise
+            finally:
+                await stream.aclose()
+
+            if not pending or reuse is None:
+                return
+            # 同一旧会话上已经发出的请求可能在重建结束后才收到失效信号。
+            if reuse.rebuild is None:
+                reuse.rebuild = asyncio.create_task(self.init_session())
+            replacement_id = await asyncio.shield(reuse.rebuild)
+            retry_stream = self._ask_question_once(
+                question, replacement_id, identify_session_expiry=True
+            )
+            try:
+                async for message in retry_stream:
+                    yield message
+            finally:
+                await retry_stream.aclose()
+        finally:
+            if session_id and reuse is not None:
+                reuse.users -= 1
+                if not reuse.users:
+                    del self._active_session_reuses[session_id]
+                    if reuse.rebuild is not None and not reuse.rebuild.done():
+                        reuse.rebuild.cancel()
+                        await asyncio.gather(reuse.rebuild, return_exceptions=True)
+
+    async def _ask_question_once(
+        self,
+        question: str,
+        session_id: Optional[str],
+        *,
+        identify_session_expiry: bool = False,
+    ) -> AsyncGenerator[IMAMessage, None]:
         """向 IMA 询问问题 (支持流式返回)"""
         if not question.strip():
             raise ValueError("Question cannot be empty")
@@ -956,7 +1062,10 @@ class IMAAPIClient:
 
             message_count = 0
             async for message in self._process_response(
-                response, trace_id=trace_id, question=question
+                response,
+                trace_id=trace_id,
+                question=question,
+                identify_session_expiry=identify_session_expiry,
             ):
                 message_count += 1
                 yield message
@@ -967,6 +1076,27 @@ class IMAAPIClient:
         finally:
             if response and not response.closed:
                 response.close()
+
+    @staticmethod
+    def _is_qa_session_expired(payload: Dict[str, Any]) -> bool:
+        """仅识别问答错误中既有的会话失效信号。"""
+        code = str(payload.get("Code", payload.get("code")))
+        detail = payload.get("Msg", payload.get("msg"))
+        detail = detail.lower() if isinstance(detail, str) else ""
+        if code in {"0", "401", "403", "600001", "600002", "600003"} or any(
+            marker in detail
+            for marker in (
+                "authentication failed", "unauthorized", "认证失败", "登录失败",
+                "登录过期", "token expired", "refresh key expired",
+            )
+        ):
+            return False
+        return (
+            code in {"41", "110031"}
+            or "token session expired" in detail
+            or "会话已过期" in detail
+            or re.search(r"\b(?:code: 41|110031)\b", detail) is not None
+        )
 
     def _is_login_expired_error(self, error_str: str) -> bool:
         """检测是否是登录过期相关错误"""
@@ -1077,7 +1207,7 @@ class IMAAPIClient:
             gen = None
             try:
                 session_id = await within_deadline(self.init_session(knowledge_base_id=knowledge_base_id))
-                gen = self.ask_question(question, session_id=session_id)
+                gen = self._ask_question_once(question, session_id=session_id)
                 while True:
                     try:
                         message = await within_deadline(gen.__anext__())

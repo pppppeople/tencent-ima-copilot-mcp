@@ -69,6 +69,250 @@ def attach_response(client, monkeypatch, response):
     return post
 
 
+@pytest.mark.parametrize("wire_format", ["sse", "json"])
+@pytest.mark.parametrize("signal", [
+    {"Code": 41, "Msg": ""},
+    {"code": "110031", "msg": ""},
+    {"Msg": "TOKEN SESSION EXPIRED"},
+    {"msg": "会话已过期，请重新登录"},
+    {"msg": "Code: 41"},
+    {"msg": "IMA error 110031"},
+])
+async def test_expired_reused_session_rebuilds_and_retries(
+    client, monkeypatch, wire_format, signal
+):
+    if wire_format == "sse":
+        expired = Response([sse(signal)])
+    else:
+        expired = Response(content_type="application/json", data=signal)
+    answer = Response([sse(text_frame("新会话回答"))])
+    post = attach_response(client, monkeypatch, expired)
+
+    async def rebuild():
+        assert expired.closed
+        return "new-session"
+
+    client.init_session.side_effect = rebuild
+    post.side_effect = [expired, answer]
+    messages = [msg async for msg in client.ask_question("test", "old-session")]
+
+    client.init_session.assert_awaited_once_with()
+    requests = [call.kwargs["json"] for call in post.await_args_list]
+    assert [request["session_id"] for request in requests] == ["old-session", "new-session"]
+    assert [request["question"] for request in requests] == ["test", "test"]
+    assert [message.content for message in messages] == ["新会话回答"]
+    assert expired.closed and answer.closed
+
+
+async def test_second_expiry_is_returned_without_another_rebuild(client, monkeypatch):
+    expired, still_expired = (Response([sse({"Code": 41})]) for _ in range(2))
+    post = attach_response(client, monkeypatch, expired)
+    post.side_effect = [expired, still_expired]
+
+    messages = [msg async for msg in client.ask_question("test", "old-session")]
+
+    client.init_session.assert_awaited_once_with()
+    assert post.await_count == 2 and expired.closed and still_expired.closed
+    assert [message.type for message in messages] == [MessageType.SYSTEM]
+    assert client._collect_system_codes(messages) == [41]
+
+
+@pytest.mark.parametrize("signal", [
+    {"Code": 410, "Msg": "Code: 410"},
+    {"code": 1100310, "msg": "1100310"},
+    {"code": 7, "msg": "session expired"},
+    {"code": 600001, "msg": "token session expired"},
+    {"code": 41, "msg": "refresh key expired"},
+    {"code": 41, "msg": "Authentication failed"},
+    {"code": 403, "msg": "unauthorized"},
+])
+async def test_unrecognized_or_authentication_api_error_does_not_rebuild(
+    client, monkeypatch, signal
+):
+    post = attach_response(client, monkeypatch, Response([sse(signal)]))
+
+    messages = [msg async for msg in client.ask_question("test", "old-session")]
+
+    client.init_session.assert_not_awaited()
+    post.assert_awaited_once()
+    assert [message.type for message in messages] == [MessageType.SYSTEM]
+    assert messages[0].content == str(signal)
+
+
+@pytest.mark.parametrize("expiry_first", [False, True])
+async def test_reused_session_with_partial_answer_is_not_resent(
+    client, monkeypatch, expiry_first
+):
+    frames = [text_frame("部分回答"), {"Code": 41}]
+    content = ["部分回答", "{'Code': 41}"]
+    if expiry_first:
+        frames.reverse()
+        content.reverse()
+    response = Response([sse(*frames)])
+    post = attach_response(client, monkeypatch, response)
+
+    messages = [msg async for msg in client.ask_question("test", "old-session")]
+
+    client.init_session.assert_not_awaited()
+    post.assert_awaited_once()
+    assert [message.content for message in messages] == content
+    assert response.closed
+
+
+async def test_json_expiry_with_partial_answer_keeps_original_messages(client, monkeypatch):
+    response = Response(content_type="application/json", data={
+        "code": 41, "msgs": [{"type": 3, "content": {"answer": "部分回答"}}],
+    })
+    post = attach_response(client, monkeypatch, response)
+
+    messages = [msg async for msg in client.ask_question("test", "old-session")]
+
+    client.init_session.assert_not_awaited()
+    post.assert_awaited_once()
+    assert [message.content for message in messages] == ["部分回答", "{'Code': 41}"]
+    assert response.json_reads == 1 and response.closed
+
+
+@pytest.mark.parametrize(
+    "failure", ["authentication", "http-401", "network", "stream-network"]
+)
+async def test_reused_session_does_not_rebuild_on_auth_or_transport_failure(
+    client, monkeypatch, failure
+):
+    error = aiohttp.ClientConnectionError("token session expired")
+    response = Response([sse({"Code": 41})], error=error)
+    post = attach_response(client, monkeypatch, response)
+    if failure == "authentication":
+        client.ensure_valid_token.side_effect = AuthenticationError("token session expired")
+        expected_error = AuthenticationError
+    elif failure == "http-401":
+        response.status = 401
+        response.text = AsyncMock(return_value='{"code": 41}')
+        expected_error = ValueError
+    else:
+        expected_error = aiohttp.ClientConnectionError
+        if failure == "network":
+            post.side_effect = error
+
+    with pytest.raises(expected_error):
+        _ = [msg async for msg in client.ask_question("test", "old-session")]
+
+    client.init_session.assert_not_awaited()
+    assert post.await_count == (0 if failure == "authentication" else 1)
+
+
+@pytest.mark.parametrize("rebuild_fails", [False, True])
+async def test_concurrent_reuse_shares_one_rebuild(client, monkeypatch, rebuild_fails):
+    late_request_sent = asyncio.Event()
+    deliver_late_expiry = asyncio.Event()
+    post = attach_response(client, monkeypatch, None)
+
+    async def respond(url, *, json, headers):
+        if json["session_id"] == "old-session":
+            if json["question"] == "late":
+                late_request_sent.set()
+                await deliver_late_expiry.wait()
+            return Response([sse({"Code": 41})])
+        assert json["session_id"] == "test-session"
+        return Response([sse(text_frame(json["question"]))])
+
+    post.side_effect = respond
+    if rebuild_fails:
+        client.init_session.side_effect = aiohttp.ClientConnectionError("synthetic")
+
+    async def ask(question):
+        return [
+            message.content
+            async for message in client.ask_question(question, "old-session")
+        ]
+
+    late = asyncio.create_task(ask("late"))
+    try:
+        await asyncio.wait_for(late_request_sent.wait(), timeout=1)
+        if rebuild_fails:
+            with pytest.raises(aiohttp.ClientConnectionError):
+                await asyncio.wait_for(ask("early"), timeout=1)
+        else:
+            assert await asyncio.wait_for(ask("early"), timeout=1) == ["early"]
+    finally:
+        deliver_late_expiry.set()
+        [result] = await asyncio.wait_for(
+            asyncio.gather(late, return_exceptions=True), timeout=1
+        )
+
+    if rebuild_fails:
+        assert isinstance(result, aiohttp.ClientConnectionError)
+    else:
+        assert result == ["late"]
+    client.init_session.assert_awaited_once_with()
+    assert post.await_count == (2 if rebuild_fails else 4)
+    assert not client._active_session_reuses
+
+
+async def test_cancelling_one_waiter_preserves_shared_rebuild(client, monkeypatch):
+    rebuild_started = asyncio.Event()
+    finish_rebuild = asyncio.Event()
+    second_qa_sent = asyncio.Event()
+    post = attach_response(client, monkeypatch, None)
+
+    async def rebuild():
+        rebuild_started.set()
+        await finish_rebuild.wait()
+        return "new-session"
+
+    async def respond(url, *, json, headers):
+        if json["session_id"] == "old-session":
+            if json["question"] == "second":
+                second_qa_sent.set()
+            return Response([sse({"Code": 41})])
+        assert json["session_id"] == "new-session"
+        return Response([sse(text_frame(json["question"]))])
+
+    client.init_session.side_effect = rebuild
+    post.side_effect = respond
+
+    async def ask(question):
+        return [
+            message.content
+            async for message in client.ask_question(question, "old-session")
+        ]
+
+    first = asyncio.create_task(ask("first"))
+    second = asyncio.create_task(ask("second"))
+    try:
+        await asyncio.wait_for(rebuild_started.wait(), timeout=1)
+        await asyncio.wait_for(second_qa_sent.wait(), timeout=1)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, timeout=1)
+        finish_rebuild.set()
+        assert await asyncio.wait_for(second, timeout=1) == ["second"]
+    finally:
+        finish_rebuild.set()
+        await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=1)
+
+    client.init_session.assert_awaited_once_with()
+    assert post.await_count == 3
+    assert not client._active_session_reuses
+
+
+@pytest.mark.parametrize("complete", [False, True])
+async def test_fresh_session_keeps_original_expiry_behavior(client, monkeypatch, complete):
+    post = attach_response(client, monkeypatch, Response([sse({"Code": 41})]))
+    if complete:
+        result = await client.ask_question_complete("test", knowledge_base_id="explicit-kb")
+        client.init_session.assert_awaited_once_with(knowledge_base_id="explicit-kb")
+        assert (result.status, result.error_category, result.truncated) == ("failed", "api", False)
+        messages = result.messages
+    else:
+        messages = [msg async for msg in client.ask_question("test")]
+        client.init_session.assert_awaited_once_with()
+
+    post.assert_awaited_once()
+    assert post.await_args.kwargs["json"]["session_id"] == "test-session"
+    assert client._collect_system_codes(messages) == [41]
+
+
 async def collect(client, response):
     return [msg async for msg in client._process_response(response, trace_id="test", question="test")]
 
@@ -236,7 +480,7 @@ async def test_deadline_during_silent_stream_preserves_partial(client, monkeypat
         yield TextMessage(type=MessageType.TEXT, content="开头", text="开头")
         await asyncio.Event().wait()
     monkeypatch.setattr(client, "init_session", AsyncMock(return_value="session"))
-    monkeypatch.setattr(client, "ask_question", stream)
+    monkeypatch.setattr(client, "_ask_question_once", stream)
     result = await client.ask_question_complete("test", timeout=0.02)
     assert result.status == "partial" and result.error_category == "timeout"
     assert client._extract_text_content(result.messages) == "开头"
@@ -443,7 +687,7 @@ async def test_deadline_preserves_references(client, monkeypatch, with_text):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(client, "init_session", AsyncMock(return_value="test-session"))
-    monkeypatch.setattr(client, "ask_question", stream)
+    monkeypatch.setattr(client, "_ask_question_once", stream)
     result = await client.ask_question_complete("test", timeout=0.02)
     assert result.status == ("partial" if with_text else "failed")
     assert result.error_category == "timeout"
