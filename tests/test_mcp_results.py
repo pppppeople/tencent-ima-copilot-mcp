@@ -40,39 +40,80 @@ def server(monkeypatch, tmp_path):
     return module
 
 
-def answer(status="complete", category=None):
+def answer(status="complete", category=None, *, source_ids=("test-ref",), with_text=True):
+    messages = []
+    if with_text:
+        messages.append(TextMessage(
+            type=MessageType.TEXT, content="第一行\n\n第二行。", text="第一行\n\n第二行。",
+        ))
+    if source_ids:
+        messages.append(KnowledgeBaseMessage(type=MessageType.KNOWLEDGE_BASE, medias=[
+            MediaInfo(id=source_id, type=1, title="合成资料", introduction="合成简介")
+            for source_id in source_ids
+        ]))
     return AnswerResult(
         status=status,
-        messages=[
-            TextMessage(type=MessageType.TEXT, content="第一行\n\n第二行。", text="第一行\n\n第二行。"),
-            KnowledgeBaseMessage(type=MessageType.KNOWLEDGE_BASE, medias=[
-                MediaInfo(id="test-ref", type=1, title="合成资料", introduction="合成简介"),
-            ]),
-        ],
+        messages=messages,
         truncated=status == "partial", error_category=category,
         error="回答已截断，未完整接收" if status == "partial" else ("合成失败" if status == "failed" else None),
     )
 
 
-@pytest.mark.parametrize("status, category", [("complete", None), ("partial", "timeout"), ("failed", "authentication")])
+@pytest.mark.parametrize(
+    "status, category, source_ids, expected_ids, reference_status",
+    [
+        pytest.param(
+            "complete", None, ("test-ref",), ("test-ref",), "present",
+            id="complete-with-references",
+        ),
+        pytest.param(
+            "complete", None, (), (), "absent", id="complete-without-references",
+        ),
+        pytest.param(
+            "partial", "timeout", ("test-ref",), ("test-ref",), "present",
+            id="partial-with-references",
+        ),
+        pytest.param(
+            "complete", None, ("test-ref", "other-ref", "test-ref"),
+            ("test-ref", "other-ref"), "present", id="duplicate-references",
+        ),
+        pytest.param(
+            "failed", "response", ("test-ref",), ("test-ref",), "present",
+            id="references-without-text",
+        ),
+    ],
+)
 @pytest.mark.parametrize("tool, params", [("ask", {"question": "test"}), ("ask_with_kb", {"question": "test", "knowledge_base_id": "test-kb"})])
-async def test_mcp_protocol_preserves_completeness_and_text(server, monkeypatch, status, category, tool, params):
-    monkeypatch.setattr(server.ima_client, "ask_question_complete", AsyncMock(return_value=answer(status, category)))
+async def test_mcp_protocol_preserves_completeness_and_text(
+    server, monkeypatch, status, category, source_ids, expected_ids, reference_status, tool, params,
+):
+    parsed = answer(status, category, source_ids=source_ids, with_text=status != "failed")
+    monkeypatch.setattr(server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
     async with Client(server.mcp) as client:
         result = await client.call_tool(tool, params, raise_on_error=False)
     assert result.is_error is (status != "complete")
     assert result.structured_content == {
         "ok": status == "complete", "status": status, "truncated": status == "partial",
-        "error_category": category, "error": answer(status, category).error,
-        "references": [{"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1}],
+        "error_category": category, "error": parsed.error,
+        "references": [
+            {"title": "合成资料", "source_id": source_id, "url": None, "order": order}
+            for order, source_id in enumerate(expected_ids, 1)
+        ],
+        "reference_count": len(expected_ids), "reference_status": reference_status,
     }
     if status == "complete":
-        assert [item.text for item in result.content] == [
-            "第一行\n\n第二行。", "### 📚 参考资料\n\n1. **合成资料**\n   > 合成简介\n\n",
-        ]
+        expected_text = ["第一行\n\n第二行。"]
+        if source_ids:
+            expected_text.append("### 📚 参考资料\n\n" + "".join(
+                f"{order}. **合成资料**\n   > 合成简介\n\n"
+                for order in range(1, len(source_ids) + 1)
+            ))
+        assert [item.text for item in result.content] == expected_text
     elif status == "partial":
         assert "第一行\n\n第二行。" in result.content[0].text
         assert "截断" in result.content[0].text and category in result.content[0].text
+    else:
+        assert [item.text for item in result.content] == ["合成失败"]
 
 
 @pytest.mark.parametrize("status", ["partial", "failed"])
@@ -97,6 +138,8 @@ async def test_validation_errors_use_mcp_error_flag(server, params):
     assert result.is_error and result.structured_content["status"] == "failed"
     assert result.structured_content["error_category"] == "validation"
     assert result.structured_content["references"] == []
+    assert result.structured_content["reference_count"] == 0
+    assert result.structured_content["reference_status"] == "absent"
 
 
 @pytest.mark.parametrize("status, category", [("complete", None), ("partial", "payload"), ("failed", "network")])

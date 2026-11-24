@@ -216,6 +216,8 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
                     "order": 1,
                 }
             ],
+            "reference_count": 1,
+            "reference_status": "present",
         }
         assert [item.text for item in result.content] == [
             "合成回答",

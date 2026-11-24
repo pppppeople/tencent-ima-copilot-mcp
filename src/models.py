@@ -2,9 +2,18 @@
 数据模型定义
 """
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, HttpUrl, field_serializer, model_validator, ConfigDict
 from enum import Enum
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    computed_field,
+    field_serializer,
+    model_validator,
+)
 
 
 class MessageType(str, Enum):
@@ -126,6 +135,16 @@ class AnswerResult(BaseModel):
     error_category: Optional[str] = None
     error: Optional[str] = None
     diagnostics: Optional[SSEParseDiagnostics] = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def reference_count(self) -> int:
+        return len(self.references)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def reference_status(self) -> Literal["present", "absent"]:
+        return "present" if self.references else "absent"
 
     @model_validator(mode="after")
     def collect_references(self) -> "AnswerResult":

@@ -123,6 +123,8 @@ def _answer_tool_result(result: AnswerResult, content: list[TextContent]) -> Ans
         "error_category": result.error_category,
         "error": result.error,
         "references": [reference.model_dump() for reference in result.references],
+        "reference_count": result.reference_count,
+        "reference_status": result.reference_status,
     }
     if result.diagnostics is not None:
         structured_content["diagnostics"] = result.diagnostics.model_dump()

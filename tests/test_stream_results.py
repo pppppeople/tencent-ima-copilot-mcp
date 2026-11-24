@@ -383,6 +383,9 @@ async def test_sse_control_fields_and_done_keep_answer_complete(client, monkeypa
     result = await client.ask_question_complete("test")
     assert result.status == "complete" and not result.truncated
     assert result.diagnostics is None
+    assert result.model_dump(include={"references", "reference_count", "reference_status"}) == {
+        "references": [], "reference_count": 0, "reference_status": "absent",
+    }
     assert client._extract_text_content(result.messages) == "ok"
     assert response.iterations == 1 and response.json_reads == 0 and post.await_count == 1
 
@@ -630,6 +633,7 @@ async def test_normalized_references_preserve_order_and_missing_fields(client, m
         {"title": None, "source_id": None, "url": "https://example.test/link", "order": 5},
         {"title": "甲", "source_id": "c", "url": None, "order": 6},
     ]
+    assert result.reference_count == 6 and result.reference_status == "present"
     # 旧消息保持全部条目，不因规范化而改写或删除。
     knowledge = [msg for msg in result.messages if isinstance(msg, KnowledgeBaseMessage)]
     assert len(knowledge[0].medias) == len(files)
@@ -658,6 +662,7 @@ async def test_references_survive_every_terminal_status(client, monkeypatch, out
     assert [ref.model_dump() for ref in result.references] == [
         {"title": "来源", "source_id": "ref", "url": "https://example.test/ref", "order": 1},
     ]
+    assert result.reference_count == 1 and result.reference_status == "present"
     assert any(isinstance(msg, KnowledgeBaseMessage) for msg in result.messages)
 
 
@@ -675,6 +680,8 @@ async def test_retry_retains_earlier_references(client, monkeypatch, retry_succe
     result = await client.ask_question_complete("test")
     assert result.status == ("complete" if retry_succeeds else "failed")
     assert [ref.source_id for ref in result.references] == (["first", "second"] if retry_succeeds else ["first"])
+    assert result.reference_count == (2 if retry_succeeds else 1)
+    assert result.reference_status == "present"
     assert post.await_count == 2
 
 
