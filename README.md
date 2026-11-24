@@ -196,6 +196,23 @@ IMA_ENV_FILE="$HOME/.claude/ima/.env" python query_ima.py --check-config
 离线覆盖见 `tests/test_check_config.py`：使用假凭证和隔离 home，拦截客户端及网络调用，
 检查退出码、错误脱敏、环境变量与文件不被修改；执行 `python -m pytest -q`。
 
+### MCP 本地连通性自检（服务已运行时）
+
+```bash
+python query_ima.py --check-server
+# 安装后也可使用 ima-query --check-server。服务使用其他端口时，例如 8082
+IMA_MCP_URL=http://127.0.0.1:8082/mcp ima-query --check-server
+```
+
+默认探测 `http://127.0.0.1:8081/mcp`。`IMA_MCP_URL` 仅接受无认证信息的 HTTP(S) 回环地址
+（`127.0.0.1`、`localhost`、`::1`），绕过系统代理且不跟随重定向。MCP 初始化和
+`tools/list` 共用 3 秒探测预算，工具列表须同时包含 `ask` 和 `ask_with_kb`。
+自检不读取 IMA 认证配置、不调用问答工具、不访问腾讯 IMA。
+
+结果为 JSON。成功退出码为 `0`，`message` 为「MCP 服务正常，IMA 上游认证及问答能力未验证」。
+地址错误、连接失败、超时或缺少工具时，退出码为 `1`，`error` 给出原因。
+`--check-server` 单独使用。需要检查本地认证字段和知识库 ID 时，运行 `--check-config`。
+
 ### 1. `ask`
 
 向腾讯 IMA 知识库询问任何问题

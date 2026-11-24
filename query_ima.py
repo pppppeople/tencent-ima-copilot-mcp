@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import sys
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -19,8 +20,10 @@ import httpx
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
-MCP_URL = os.environ.get("IMA_MCP_URL", "http://127.0.0.1:8081/mcp")
+DEFAULT_MCP_URL = "http://127.0.0.1:8081/mcp"
+MCP_URL = os.environ.get("IMA_MCP_URL", DEFAULT_MCP_URL)
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+SERVER_CHECK_TIMEOUT = 3.0
 
 
 def check_config(knowledge_base_id: str | None = None) -> dict[str, Any]:
@@ -81,10 +84,12 @@ def _direct_httpx_client_factory(
     timeout: httpx.Timeout | None = None,
     auth: httpx.Auth | None = None,
     follow_redirects: bool = True,
+    *,
+    allow_redirects: bool = True,
 ) -> httpx.AsyncClient:
     """Create a local MCP client that cannot inherit an OS-level proxy."""
     kwargs: dict[str, Any] = {
-        "follow_redirects": follow_redirects,
+        "follow_redirects": follow_redirects and allow_redirects,
         "trust_env": False,
     }
     if headers is not None:
@@ -104,6 +109,42 @@ def mcp_transport(url: str) -> str | StreamableHttpTransport:
             httpx_client_factory=_direct_httpx_client_factory,
         )
     return url
+
+
+async def check_server(url: str) -> dict[str, Any]:
+    """Initialize the local MCP session and inspect its tool list."""
+    result: dict[str, Any] = {"ok": False, "check_server": True}
+    try:
+        endpoint = httpx.URL(url)
+        if (
+            endpoint.scheme not in {"http", "https"}
+            or endpoint.host not in LOOPBACK_HOSTS
+            or endpoint.userinfo
+        ):
+            raise ValueError
+    except (httpx.InvalidURL, ValueError):
+        result["error"] = "IMA_MCP_URL 必须是无认证信息的 HTTP(S) 回环地址"
+        return result
+
+    transport = StreamableHttpTransport(
+        str(endpoint),
+        httpx_client_factory=partial(
+            _direct_httpx_client_factory, allow_redirects=False
+        ),
+    )
+    try:
+        async with Client(transport) as client:
+            tools = await client.list_tools()
+    except Exception:
+        result["error"] = "MCP 初始化或 tools/list 失败，请检查本地服务和 IMA_MCP_URL"
+        return result
+
+    missing = {"ask", "ask_with_kb"} - {tool.name for tool in tools}
+    if missing:
+        result["error"] = f"MCP 工具列表缺少：{', '.join(sorted(missing))}"
+    else:
+        result.update(ok=True, message="MCP 服务正常，IMA 上游认证及问答能力未验证")
+    return result
 
 
 def content_to_text(result: Any) -> str:
@@ -151,15 +192,40 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Query IMA MCP")
     parser.add_argument("question", nargs="?", help="Question to ask IMA")
     parser.add_argument("--kb", help="Optional knowledge base ID")
-    parser.add_argument("--check-config", action="store_true", help="Check local configuration without HTTP requests")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Check local configuration without HTTP requests",
+    )
+    checks.add_argument(
+        "--check-server",
+        action="store_true",
+        help="Check loopback MCP connection and tool list",
+    )
     args = parser.parse_args()
 
     if args.check_config:
         payload = check_config(args.kb)
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0 if payload["ok"] else 1)
+    if args.check_server:
+        if args.question is not None or args.kb is not None:
+            parser.error("--check-server 不能和 question 或 --kb 一起使用")
+        try:
+            payload = asyncio.run(
+                asyncio.wait_for(check_server(MCP_URL), timeout=SERVER_CHECK_TIMEOUT)
+            )
+        except asyncio.TimeoutError:
+            payload = {
+                "ok": False,
+                "check_server": True,
+                "error": "MCP 本地连通性探测超时",
+            }
+        print(json.dumps(payload, ensure_ascii=False))
+        sys.exit(0 if payload["ok"] else 1)
     if args.question is None:
-        parser.error("必须提供 question，或使用 --check-config")
+        parser.error("必须提供 question，或使用 --check-config 或 --check-server")
 
     try:
         payload = asyncio.run(query(args.question, args.kb))
