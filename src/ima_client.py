@@ -12,6 +12,7 @@ import string
 import time
 import traceback
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -57,6 +58,9 @@ from .models import (
 )
 
 
+
+
+MAX_ASK_TIMEOUT = 300
 
 
 class AuthenticationError(ValueError):
@@ -1186,7 +1190,10 @@ class IMAAPIClient:
         knowledge_base_id: Optional[str] = None,
     ) -> AnswerResult:
         """返回完整/部分/失败终态；仅在未收到回答的瞬态故障上重试。"""
-        deadline = time.monotonic() + timeout if timeout is not None else None
+        timeout = MAX_ASK_TIMEOUT if timeout is None else timeout
+        if isinstance(timeout, bool) or not 0 < timeout <= MAX_ASK_TIMEOUT:
+            raise ValueError(f"timeout 必须大于 0 且不超过 {MAX_ASK_TIMEOUT} 秒")
+        deadline = time.monotonic() + timeout
         reference_messages: List[IMAMessage] = []
         last_messages: List[IMAMessage] = []
 
@@ -1195,10 +1202,31 @@ class IMAAPIClient:
             result.references = normalize_references(reference_messages)
             return result
 
-        async def within_deadline(awaitable):
-            if deadline is None:
-                return await awaitable
-            return await asyncio.wait_for(awaitable, max(0, deadline - time.monotonic()))
+        async def within_deadline(operation, /, *args, **kwargs):
+            async def run():
+                # 任务实际开始执行时也检查，避免事件循环延迟导致过期后启动新操作。
+                if time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError
+                return await operation(*args, **kwargs)
+
+            return await asyncio.wait_for(run(), max(0, deadline - time.monotonic()))
+
+        @asynccontextmanager
+        async def request_slot():
+            acquired = False
+
+            async def acquire():
+                nonlocal acquired
+                await self._ask_semaphore.acquire()
+                acquired = True
+
+            try:
+                await within_deadline(acquire)
+                yield
+            finally:
+                # wait_for 在独立任务中获取配额，按实际获取结果释放配额。
+                if acquired:
+                    self._ask_semaphore.release()
 
         async def attempt_request() -> AnswerResult:
             nonlocal last_messages
@@ -1206,11 +1234,11 @@ class IMAAPIClient:
             last_messages = messages
             gen = None
             try:
-                session_id = await within_deadline(self.init_session(knowledge_base_id=knowledge_base_id))
+                session_id = await within_deadline(self.init_session, knowledge_base_id=knowledge_base_id)
                 gen = self._ask_question_once(question, session_id=session_id)
                 while True:
                     try:
-                        message = await within_deadline(gen.__anext__())
+                        message = await within_deadline(gen.__anext__)
                         messages.append(message)
                         if isinstance(message, KnowledgeBaseMessage):
                             reference_messages.append(message)
@@ -1235,17 +1263,17 @@ class IMAAPIClient:
                 raise ValueError("未收到有效回答文本")
             return AnswerResult(status="complete", messages=messages)
 
-        async with self._ask_semaphore:
-            try:
+        try:
+            async with request_slot():
                 async def request_with_retry() -> AnswerResult:
                     retryer = AsyncRetrying(
                         stop=stop_after_attempt(self.config.retry_count + 1),
                         wait=wait_exponential(multiplier=1, min=1, max=10),
                         retry=retry_if_exception(
-                            lambda exc: (deadline is None or time.monotonic() < deadline)
+                            lambda exc: time.monotonic() < deadline
                             and self._should_retry_ask_exception(exc)
                         ),
-                        sleep=lambda delay: within_deadline(asyncio.sleep(delay)),
+                        sleep=lambda delay: within_deadline(asyncio.sleep, delay),
                         before_sleep=before_sleep_log(logger, "WARNING"),
                         reraise=True,
                     )
@@ -1257,7 +1285,7 @@ class IMAAPIClient:
                                 raise
                             except ValueError as exc:
                                 if self._is_login_expired_error(str(exc)):
-                                    if not await within_deadline(self.refresh_token()):
+                                    if not await within_deadline(self.refresh_token):
                                         raise AuthenticationError(self._build_auth_error_message()) from exc
                                     return await attempt_request()
                                 raise
@@ -1270,11 +1298,11 @@ class IMAAPIClient:
                     if code3_retry_used >= 2:
                         return finalize(result)
                     delay = min(4.0 * (2 ** code3_retry_used), 16.0) + random.uniform(0.2, 0.8)
-                    await within_deadline(asyncio.sleep(delay))
+                    await within_deadline(asyncio.sleep, delay)
                 raise ValueError("Code=3 重试耗尽")
-            except Exception as exc:
-                logger.error("问答失败", error_type=type(exc).__name__, question_length=len(question))
-                return finalize(self._interrupted_result(last_messages, exc))
+        except Exception as exc:
+            logger.error("问答失败", error_type=type(exc).__name__, question_length=len(question))
+            return finalize(self._interrupted_result(last_messages, exc))
 
     def _extract_text_content(self, messages: List[IMAMessage]) -> str:
         """从消息列表中提取文本内容 - 仅提取文本类型的消息"""

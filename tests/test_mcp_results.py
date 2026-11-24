@@ -1,5 +1,6 @@
 """Exercise the actual in-memory FastMCP boundary and CLI result contract."""
 
+import asyncio
 import importlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -88,9 +89,11 @@ async def test_mcp_protocol_preserves_completeness_and_text(
     server, monkeypatch, status, category, source_ids, expected_ids, reference_status, tool, params,
 ):
     parsed = answer(status, category, source_ids=source_ids, with_text=status != "failed")
-    monkeypatch.setattr(server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
+    ask = AsyncMock(return_value=parsed)
+    monkeypatch.setattr(server.ima_client, "ask_question_complete", ask)
     async with Client(server.mcp) as client:
         result = await client.call_tool(tool, params, raise_on_error=False)
+    ask.assert_awaited_once_with("test", timeout=300, knowledge_base_id="test-kb")
     assert result.is_error is (status != "complete")
     assert result.structured_content == {
         "ok": status == "complete", "status": status, "truncated": status == "partial",
@@ -140,6 +143,44 @@ async def test_validation_errors_use_mcp_error_flag(server, params):
     assert result.structured_content["references"] == []
     assert result.structured_content["reference_count"] == 0
     assert result.structured_content["reference_status"] == "absent"
+
+
+@pytest.mark.parametrize("tool, params", [
+    ("ask", {"question": "test"}),
+    ("ask_with_kb", {"question": "test", "knowledge_base_id": "test-kb"}),
+])
+async def test_mcp_shorter_timeout_expires_in_queue(server, monkeypatch, tool, params):
+    ima = server.ima_client
+    init = AsyncMock(side_effect=AssertionError("queued request must not initialize a session"))
+    monkeypatch.setattr(ima, "init_session", init)
+    async with Client(server.mcp, timeout=2) as client:
+        async with ima._ask_semaphore:
+            result = await client.call_tool(
+                tool, {**params, "timeout": 0.05}, raise_on_error=False,
+            )
+            assert ima._ask_semaphore.locked()
+        # A timed-out waiter neither releases the active slot nor consumes its next use.
+        await asyncio.wait_for(ima._ask_semaphore.acquire(), timeout=1)
+        ima._ask_semaphore.release()
+
+    assert result.is_error and result.structured_content["status"] == "failed"
+    assert result.structured_content["error_category"] == "timeout"
+    init.assert_not_awaited()
+
+
+@pytest.mark.parametrize("tool, params", [
+    ("ask", {"question": "test"}),
+    ("ask_with_kb", {"question": "test", "knowledge_base_id": "test-kb"}),
+])
+@pytest.mark.parametrize("invalid_timeout", [301, 0, -1, True, "30"])
+async def test_mcp_rejects_invalid_budget(server, tool, params, invalid_timeout):
+    async with Client(server.mcp) as client:
+        result = await client.call_tool(
+            tool, {**params, "timeout": invalid_timeout}, raise_on_error=False,
+        )
+    assert result.is_error
+    assert "timeout" in result.content[0].text
+    server.ensure_client_ready.assert_not_awaited()
 
 
 @pytest.mark.parametrize("status, category", [("complete", None), ("partial", "payload"), ("failed", "network")])

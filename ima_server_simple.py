@@ -9,15 +9,19 @@ import asyncio
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated
 
 from fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 from fastmcp.tools.tool import ToolResult
 from loguru import logger
+from pydantic import Field
 
 from src.config import config_manager, get_config, get_app_config
-from src.ima_client import IMAAPIClient
+from src.ima_client import MAX_ASK_TIMEOUT, IMAAPIClient
 from src.models import AnswerResult
+
+AskTimeout = Annotated[float, Field(gt=0, le=MAX_ASK_TIMEOUT, strict=True)]
 
 # 配置详细的调试日志
 app_config = get_app_config()
@@ -136,7 +140,9 @@ def _failed_answer(error: str, category: str) -> AnswerToolResult:
     return _answer_tool_result(result, [TextContent(type="text", text=error)])
 
 
-async def _ask_with_target_kb(question: str, knowledge_base_id: str) -> AnswerToolResult:
+async def _ask_with_target_kb(
+    question: str, knowledge_base_id: str, timeout: float,
+) -> AnswerToolResult:
     """执行一次指定知识库的问答，并显式交付完整性和错误类别。"""
     if not question or not question.strip():
         return _failed_answer("问题不能为空", "validation")
@@ -146,7 +152,7 @@ async def _ask_with_target_kb(question: str, knowledge_base_id: str) -> AnswerTo
 
     try:
         result = await ima_client.ask_question_complete(
-            question, timeout=300, knowledge_base_id=knowledge_base_id.strip()
+            question, timeout=timeout, knowledge_base_id=knowledge_base_id.strip()
         )
         response = ima_client._extract_text_content(result.messages) if result.messages else ""
         if result.status == "failed":
@@ -207,11 +213,12 @@ async def ensure_client_ready():
 
 
 @mcp.tool()
-async def ask(question: str) -> ToolResult:
+async def ask(question: str, timeout: AskTimeout = MAX_ASK_TIMEOUT) -> ToolResult:
     """向腾讯 IMA 知识库询问任何问题
 
     Args:
         question: 要询问的问题
+        timeout: 单次问答总预算（秒），包含排队，默认 300 秒
 
     Returns:
         IMA 知识库的回答
@@ -239,16 +246,19 @@ async def ask(question: str) -> ToolResult:
         logger.debug("🔍 ask 工具调用", question_length=len(question))
 
         default_kb_id = _get_knowledge_base_ids()[0]
-        return await _ask_with_target_kb(question=question, knowledge_base_id=default_kb_id)
+        return await _ask_with_target_kb(question, default_kb_id, timeout)
 
 
 @mcp.tool()
-async def ask_with_kb(question: str, knowledge_base_id: str) -> ToolResult:
+async def ask_with_kb(
+    question: str, knowledge_base_id: str, timeout: AskTimeout = MAX_ASK_TIMEOUT,
+) -> ToolResult:
     """向指定知识库询问问题（多知识库模式使用）
 
     Args:
         question: 要询问的问题
         knowledge_base_id: 目标知识库 ID（必须在配置的知识库列表中）
+        timeout: 单次问答总预算（秒），包含排队，默认 300 秒
 
     Returns:
         IMA 知识库的回答
@@ -265,7 +275,7 @@ async def ask_with_kb(question: str, knowledge_base_id: str) -> ToolResult:
             question_length=len(question),
             knowledge_base_id=knowledge_base_id,
         )
-        return await _ask_with_target_kb(question=question, knowledge_base_id=knowledge_base_id)
+        return await _ask_with_target_kb(question, knowledge_base_id, timeout)
 
 
 @mcp.resource("ima://config")

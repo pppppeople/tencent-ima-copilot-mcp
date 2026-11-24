@@ -16,7 +16,7 @@
 - 🧯 **Code=3 自愈**: 对高并发瞬时 `Code=3` 错误执行退避重试并自动恢复
 - 🚦 **并发限流**: 默认串行问答（并发=1），降低请求突发导致的系统错误
 - 📝 **Loguru-enhanced Logging**: 采用 Loguru 提升日志体验，提供更清晰、结构化的日志输出
-- ⏱️ **超时保护**: 内置请求超时机制，防止长时间阻塞 (已提升至 300 秒)
+- ⏱️ **超时保护**: 单次问答共用一个总预算，默认 300 秒，MCP 调用方可按请求缩短
 - 🎯 **一键启动**: 简化的启动流程，自动环境检查和配置验证
 - 🐳 **Docker 支持**: 提供官方 Docker 镜像，开箱即用
 
@@ -202,6 +202,7 @@ IMA_ENV_FILE="$HOME/.claude/ima/.env" python query_ima.py --check-config
 
 **参数:**
 - `question` (必需): 要询问的问题
+- `timeout` (可选): 本次问答总预算，单位为秒，支持小数，默认 `300`
 
 **示例:**
 ```
@@ -214,7 +215,7 @@ IMA_ENV_FILE="$HOME/.claude/ima/.env" python query_ima.py --check-config
 - 智能 token 刷新，确保认证有效
 - 内置并发限流（默认 `IMA_ASK_CONCURRENCY_LIMIT=1`）
 - 检测到 `Code=3` 且无文本时自动指数退避重试（最多 2 次）
-- **300 秒超时保护**，防止长时间等待
+- 排队与问答处理共用同一超时预算
 - MCP `content` 保留原有 **`TextContent` 列表**，包含**回答文本**和格式化后的**参考资料**；`structuredContent` 明确标识完整性与错误（见下方契约）。
 
 > 注意：当配置了多个知识库 ID 时，`ask` 会直接报错并提示改用 `ask_with_kb`。
@@ -226,6 +227,7 @@ IMA_ENV_FILE="$HOME/.claude/ima/.env" python query_ima.py --check-config
 **参数:**
 - `question` (必需): 要询问的问题
 - `knowledge_base_id` (必需): 目标知识库 ID（必须在配置列表中）
+- `timeout` (可选): 本次问答总预算，单位为秒，支持小数，默认 `300`
 
 **示例:**
 ```
@@ -235,6 +237,8 @@ knowledge_base_id: "7305806844290061"
 
 ### 问答结果与流消费契约
 
+- 两个 MCP 问答工具都接受 `0 < timeout <= 300` 的数字。例如，调用 `ask` 时传入 `{"question": "什么是机器学习？", "timeout": 30}`，为这次请求指定 30 秒预算。超出范围会在 MCP 参数校验时被拒绝。直接调用 `ask_question_complete()` 也默认使用 300 秒并校验同一范围。
+- 总预算从等待问答并发配额前开始，排队、认证刷新、会话初始化、流读取和重试退避都使用同一截止时间。预算耗尽会终止当前等待，且不会再发起重试。排队超时返回 `failed` 和 `error_category=timeout`。本地 `ima-query` / `query_ima.py` 的 FastMCP 客户端等待上限为 180 秒，可能先于默认的服务端预算结束。
 - 直接调用 `IMAAPIClient.ask_question(question, session_id=...)` 复用会话时，如果正常读完的 SSE 或 JSON 问答响应没有回答文本，且返回已有的会话失效信号（`41`、`110031`、`token session expired`、`会话已过期`），客户端用现有 `init_session()` 按配置的默认知识库重建一次，用新会话重试同一问题一次。同一个客户端内重叠复用同一旧会话的请求共享重建结果，调用结束后释放这份内存状态。已经收到回答文本、认证失败、传输失败及其他错误均不触发重建。省略 `session_id` 的调用和 `ask_question_complete()` 沿用各自的新会话流程。
 - 一个 HTTP 响应按 `Content-Type` 只选择一次 JSON 或 SSE 解析。SSE 增量消费，支持旧文本格式、引用、跨块 UTF-8 及无末尾换行；不再按 chunk 数重放整段响应。坏帧局部跳过后仍解析后续帧，但最终显式标为解析异常，不能报完整成功。
 - `ask_question_complete()` 返回 `AnswerResult`（原先为消息列表）：`status` 为 `complete` / `partial` / `failed`，另含 `messages`、`references`、`truncated`、`error_category`、`error`。旧文本/参考资料提取函数继续接收 `result.messages`；需要可追溯来源时读取 `result.references`。
@@ -243,7 +247,7 @@ knowledge_base_id: "7305806844290061"
 - `complete` 表示正常读到 EOF、收到有效回答文本且无 API 错误码；完整回答与参考资料的格式保持不变。当前兼容协议不强制要求 `[DONE]`，所以无法识别未报告传输错误的服务端提前 EOF。
 - 超时、载荷错误、网络断开、坏帧等发生后，已有文本返回 `partial`，`truncated=true`，文本明确附加“截断”提示并保留错误类别；没有可用文本则为 `failed`。部分回答不自动重发或拼接另一请求的回答。
 - SSE 解析异常按单条 HTTP 响应生成 `diagnostics`，写入服务日志。由该异常结束的问答也在 `AnswerResult` 和 MCP `structuredContent` 中提供摘要。`frames_total` 是已尝试解析的数据帧数，包含有效但不产生文本的帧，排除空行、注释、控制字段、空 `data:` 和 `[DONE]`。`frames_invalid` 是其中解析失败的帧数。`last_event` 是最近一次解析异常的固定分类，取值为 `invalid_json`、`invalid_frame` 或 `invalid_utf8`。UTF-8 解码失败的位置无法可靠划分为数据帧，因此只更新异常分类。摘要只包含这三个字段，无问题、回答、原始帧、Cookie、认证头或异常原文。检测到解析异常的响应即使启用了原始日志也不落盘。正常回答仍返回 `complete`，MCP 省略 `diagnostics`。
-- 刷新 Token 的网络异常继续抛给 Tenacity 重试，不转换为认证失败；明确认证失败不按网络错误重试。未收到文本的瞬态问答故障继续重试，`Code=3` 重试耗尽返回失败。总超时同时约束流读取和重试等待，静默流也会终止。
+- 刷新 Token 的网络异常继续抛给 Tenacity 重试，不转换为认证失败；明确认证失败不按网络错误重试。在预算内，未收到文本的瞬态问答故障继续重试，`Code=3` 重试耗尽返回失败。
 - MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error`、`references`、`reference_count`、`reference_status`；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
 - `query_ima.py` / `ima-query` 从结构化状态及 MCP 错误标志判断 `ok`，不再猜测 `[ERROR]` 文本前缀；缺少结果契约时不报成功。JSON 输出保留 `question`、`answer`、`status`、`truncated`、`error_category` 等旧字段，新增 `references`（旧服务未提供时为 `[]`）；部分/失败时 `ok=false`，退出码为 2；调用异常退出码为 1。更新消费方时需配套更新 MCP 服务端，旧服务的无结构化结果不视为完整成功。
 

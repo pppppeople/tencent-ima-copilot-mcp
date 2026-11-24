@@ -489,6 +489,100 @@ async def test_deadline_during_silent_stream_preserves_partial(client, monkeypat
     assert client._extract_text_content(result.messages) == "开头"
 
 
+async def test_queue_and_session_setup_share_one_deadline(client, monkeypatch):
+    from src import ima_client as module
+
+    now = 100.0
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now))
+    semaphore = client._ask_semaphore
+    acquire = semaphore.acquire
+    queued = asyncio.Event()
+    stream_started = asyncio.Event()
+
+    async def acquire_slot():
+        queued.set()
+        await acquire()
+
+    async def init_session(**kwargs):
+        nonlocal now
+        now += 6
+        return "test-session"
+
+    async def stream(*args, **kwargs):
+        stream_started.set()
+        yield TextMessage(type=MessageType.TEXT, content="回答", text="回答")
+
+    init = AsyncMock(side_effect=init_session)
+    monkeypatch.setattr(client, "init_session", init)
+    monkeypatch.setattr(client, "_ask_question_once", stream)
+    async with semaphore:
+        monkeypatch.setattr(semaphore, "acquire", acquire_slot)
+        request = asyncio.create_task(client.ask_question_complete("test", timeout=30))
+        await asyncio.wait_for(queued.wait(), timeout=1)
+        now += 25
+
+    result = await asyncio.wait_for(request, timeout=1)
+    assert result.status == "failed" and result.error_category == "timeout"
+    init.assert_awaited_once()
+    assert not stream_started.is_set()
+
+
+@pytest.mark.parametrize("phase", ["refresh", "init"])
+async def test_deadline_cancels_setup_without_retry(client, monkeypatch, phase):
+    client.config.retry_count = 2
+    client.config.user_id = "test-user"
+    client.config.refresh_token = "test-refresh"
+    expected_url = client.base_url + (
+        client.refresh_endpoint if phase == "refresh" else client.init_session_endpoint
+    )
+    if phase == "init":
+        monkeypatch.setattr(client, "ensure_valid_token", AsyncMock(return_value=True))
+    requests = []
+    cancelled = asyncio.Event()
+
+    @asynccontextmanager
+    async def post(url, **kwargs):
+        requests.append(url)
+        try:
+            await asyncio.Event().wait()
+            yield
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(client, "_get_session", AsyncMock(return_value=SimpleNamespace(post=post)))
+    result = await asyncio.wait_for(client.ask_question_complete("test", timeout=0.15), timeout=2)
+    assert result.status == "failed" and result.error_category == "timeout"
+    assert requests == [expected_url] and cancelled.is_set()
+
+
+@pytest.mark.parametrize("retry_kind", ["network", "code3"])
+async def test_deadline_expires_in_backoff_without_retry(client, monkeypatch, retry_kind):
+    from src import ima_client as module
+
+    client.config.retry_count = 2
+    response = (Response(error=aiohttp.ClientConnectionError("synthetic"))
+                if retry_kind == "network" else Response([sse({"Code": 3})]))
+    post = attach_response(client, monkeypatch, response)
+    waits = []
+
+    async def backoff(delay):
+        waits.append(delay)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": backoff}))
+    result = await asyncio.wait_for(client.ask_question_complete("test", timeout=0.15), timeout=2)
+    assert result.status == "failed" and result.error_category == "timeout"
+    assert len(waits) == 1 and post.await_count == 1 and response.closed
+
+
+async def test_python_client_rejects_budget_above_cap(client, monkeypatch):
+    init = AsyncMock()
+    monkeypatch.setattr(client, "init_session", init)
+    with pytest.raises(ValueError, match="300"):
+        await client.ask_question_complete("test", timeout=301)
+    init.assert_not_awaited()
+
+
 async def test_no_text_network_failure_is_retried(client, monkeypatch):
     import src.ima_client as module
     monkeypatch.setattr(module, "wait_exponential", lambda **kwargs: wait_none())
