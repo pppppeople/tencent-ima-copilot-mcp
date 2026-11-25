@@ -126,6 +126,15 @@ class SSEParseDiagnostics(BaseModel):
     last_event: Optional[Literal["invalid_json", "invalid_frame", "invalid_utf8"]] = None
 
 
+class QueryMetrics(BaseModel):
+    """一次问答的阶段耗时（毫秒）及实际重试次数。"""
+
+    queue_ms: int
+    total_ms: int
+    first_text_ms: Optional[int]
+    retry_count: int
+
+
 class _RecoveryAdvice(NamedTuple):
     retryable: bool
     recovery_action: Optional[str]
@@ -177,6 +186,7 @@ class AnswerResult(BaseModel):
     error_category: Optional[str] = None
     error: Optional[str] = None
     diagnostics: Optional[SSEParseDiagnostics] = None
+    metrics: Optional[QueryMetrics] = None
 
     @property
     def _recovery_advice(self) -> _RecoveryAdvice:

@@ -182,6 +182,7 @@ async def query(question: str, knowledge_base_id: str | None = None) -> dict[str
         "recovery_action": structured.get("recovery_action"),
         "suggested_action": structured.get("suggested_action"),
         "references": structured.get("references", []),
+        "metrics": structured.get("metrics"),
     }
     if not ok:
         payload["error"] = structured.get("error") or "MCP 未返回完整成功结果"

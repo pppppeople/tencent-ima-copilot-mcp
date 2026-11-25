@@ -16,6 +16,7 @@ from src.models import (
     KnowledgeBaseMessage,
     MediaInfo,
     MessageType,
+    QueryMetrics,
     SSEParseDiagnostics,
     TextMessage,
 )
@@ -225,6 +226,9 @@ async def test_mcp_shorter_timeout_expires_in_queue(server, monkeypatch, tool, p
 
     assert result.is_error and result.structured_content["status"] == "failed"
     assert result.structured_content["error_category"] == "timeout"
+    metrics = result.structured_content["metrics"]
+    assert 0 < metrics["queue_ms"] <= metrics["total_ms"]
+    assert metrics["first_text_ms"] is None and metrics["retry_count"] == 0
     init.assert_not_awaited()
 
 
@@ -245,13 +249,18 @@ async def test_mcp_rejects_invalid_budget(server, tool, params, invalid_timeout)
 
 @pytest.mark.parametrize("status, category", [("complete", None), ("partial", "payload"), ("failed", "network")])
 async def test_query_reads_real_mcp_structured_result(server, monkeypatch, status, category):
-    monkeypatch.setattr(server.ima_client, "ask_question_complete", AsyncMock(return_value=answer(status, category)))
+    parsed = answer(status, category, with_text=status != "failed")
+    parsed.metrics = QueryMetrics(
+        queue_ms=8, total_ms=40, first_text_ms=None if status == "failed" else 23, retry_count=1,
+    )
+    monkeypatch.setattr(server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
     monkeypatch.setattr(query_ima, "mcp_transport", lambda url: server.mcp)
     payload = await query_ima.query("test")
     assert payload["ok"] is (status == "complete")
     assert payload["status"] == status
     assert payload["truncated"] is (status == "partial")
     assert payload["error_category"] == category
+    assert payload["metrics"] == parsed.metrics.model_dump()
     assert payload["references"] == [
         {"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1},
     ]
@@ -282,7 +291,8 @@ async def test_query_does_not_infer_success_or_failure_from_text_prefix(monkeypa
             return result
 
     monkeypatch.setattr(query_ima, "Client", FakeClient)
-    assert (await query_ima.query("test"))["ok"] is True
+    payload = await query_ima.query("test")
+    assert payload["ok"] is True and payload["metrics"] is None
     for structured in (None, {"status": "failed", "error_category": "network"}):
         result.structured_content = structured
         payload = await query_ima.query("test")

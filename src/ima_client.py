@@ -35,6 +35,7 @@ from tenacity import (
 from .models import (
     IMAConfig,
     AnswerResult,
+    QueryMetrics,
     SSEParseDiagnostics,
     normalize_references,
     IMAMessage,
@@ -1193,13 +1194,26 @@ class IMAAPIClient:
         timeout = MAX_ASK_TIMEOUT if timeout is None else timeout
         if isinstance(timeout, bool) or not 0 < timeout <= MAX_ASK_TIMEOUT:
             raise ValueError(f"timeout 必须大于 0 且不超过 {MAX_ASK_TIMEOUT} 秒")
-        deadline = time.monotonic() + timeout
+        started_at = time.monotonic()
+        deadline = started_at + timeout
+        queue_finished_at: Optional[float] = None
+        first_text_ms: Optional[int] = None
+        attempts_started = 0
         reference_messages: List[IMAMessage] = []
         last_messages: List[IMAMessage] = []
 
         def finalize(result: AnswerResult) -> AnswerResult:
             # 重试可以替换回答，但不能抹掉已经解析到的来源。
             result.references = normalize_references(reference_messages)
+            finished_at = time.monotonic()
+            queue_end = queue_finished_at if queue_finished_at is not None else finished_at
+            result.metrics = QueryMetrics(
+                queue_ms=round((queue_end - started_at) * 1000),
+                total_ms=round((finished_at - started_at) * 1000),
+                first_text_ms=first_text_ms,
+                retry_count=max(0, attempts_started - 1),
+            )
+            logger.info("问答耗时与重试统计", metrics=result.metrics.model_dump())
             return result
 
         async def within_deadline(operation, /, *args, **kwargs):
@@ -1213,33 +1227,47 @@ class IMAAPIClient:
 
         @asynccontextmanager
         async def request_slot():
-            acquired = False
+            nonlocal queue_finished_at
 
             async def acquire():
-                nonlocal acquired
+                nonlocal queue_finished_at
                 await self._ask_semaphore.acquire()
-                acquired = True
+                queue_finished_at = time.monotonic()
 
             try:
                 await within_deadline(acquire)
                 yield
             finally:
                 # wait_for 在独立任务中获取配额，按实际获取结果释放配额。
-                if acquired:
+                if queue_finished_at is None:
+                    queue_finished_at = time.monotonic()
+                else:
                     self._ask_semaphore.release()
 
+        async def start_attempt() -> str:
+            # 只计实际开始的问答尝试，预算用尽而取消的退避不计。
+            nonlocal attempts_started
+            attempts_started += 1
+            return await self.init_session(knowledge_base_id=knowledge_base_id)
+
         async def attempt_request() -> AnswerResult:
-            nonlocal last_messages
+            nonlocal last_messages, first_text_ms
             messages: List[IMAMessage] = []
             last_messages = messages
             gen = None
             try:
-                session_id = await within_deadline(self.init_session, knowledge_base_id=knowledge_base_id)
+                session_id = await within_deadline(start_attempt)
                 gen = self._ask_question_once(question, session_id=session_id)
                 while True:
                     try:
                         message = await within_deadline(gen.__anext__)
                         messages.append(message)
+                        if (
+                            first_text_ms is None
+                            and message.type == MessageType.TEXT
+                            and message.content.strip()
+                        ):
+                            first_text_ms = round((time.monotonic() - started_at) * 1000)
                         if isinstance(message, KnowledgeBaseMessage):
                             reference_messages.append(message)
                     except StopAsyncIteration:

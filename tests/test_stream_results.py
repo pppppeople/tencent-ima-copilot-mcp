@@ -69,6 +69,113 @@ def attach_response(client, monkeypatch, response):
     return post
 
 
+@pytest.fixture
+def advance_query_clock(monkeypatch):
+    from src import ima_client as module
+
+    now = 100.0
+
+    def advance(milliseconds):
+        nonlocal now
+        now += milliseconds / 1000
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now))
+    return advance
+
+
+@pytest.mark.parametrize("status, category, first_text_ms, total_ms", [
+    ("complete", None, 60, 110),
+    ("partial", "payload", 60, 110),
+    ("failed", "timeout", None, 200),
+])
+async def test_query_metrics_for_stream_outcomes(
+    client, monkeypatch, advance_query_clock, status, category, first_text_ms, total_ms,
+):
+    question = "synthetic-metrics-question"
+    first_answer = "synthetic-metrics-first-answer"
+    last_answer = "synthetic-metrics-last-answer"
+
+    class TimedResponse(Response):
+        @property
+        def content(self):
+            return chunks()
+
+    async def chunks():
+        advance_query_clock(25)
+        yield sse(reference_frame([{"id": "test-ref", "title": "合成资料"}]), text_frame("   "))
+        if category == "timeout":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                advance_query_clock(160)
+            return
+        advance_query_clock(20)
+        yield sse(text_frame(first_answer))
+        advance_query_clock(40)
+        yield sse(text_frame(last_answer))
+        advance_query_clock(10)
+        if category == "payload":
+            raise aiohttp.ClientPayloadError("synthetic truncated stream")
+
+    response = TimedResponse()
+    post = attach_response(client, monkeypatch, response)
+
+    async def init_session(**kwargs):
+        advance_query_clock(15)
+        return "test-session"
+
+    monkeypatch.setattr(client, "init_session", init_session)
+    logs = []
+    sink_id = logger.add(logs.append, format="{message} {extra}", diagnose=False)
+    try:
+        result = await client.ask_question_complete(question, timeout=0.2)
+    finally:
+        logger.remove(sink_id)
+
+    assert result.status == status and result.error_category == category
+    assert result.reference_count == 1 and post.await_count == 1 and response.closed
+    metrics = result.metrics.model_dump()
+    assert metrics == {
+        "queue_ms": 0, "total_ms": total_ms, "first_text_ms": first_text_ms, "retry_count": 0,
+    }
+    metric_logs = [entry for entry in logs if entry.record["message"] == "问答耗时与重试统计"]
+    assert len(metric_logs) == 1 and metric_logs[0].record["extra"] == {"metrics": metrics}
+    output = json.dumps(metrics) + "".join(logs)
+    for sensitive in (question, first_answer, last_answer, "test-cookie", "test-bkn"):
+        assert sensitive not in output
+    assert client.raw_log_dir is None
+
+
+async def test_query_metrics_include_successful_queue_wait(client, monkeypatch, advance_query_clock):
+    response = Response([sse(text_frame("回答"))])
+    post = attach_response(client, monkeypatch, response)
+    semaphore = client._ask_semaphore
+    acquire = semaphore.acquire
+    queued = asyncio.Event()
+
+    async def acquire_slot():
+        queued.set()
+        return await acquire()
+
+    async def send(*args, **kwargs):
+        advance_query_clock(50)
+        return response
+
+    post.side_effect = send
+    async with semaphore:
+        monkeypatch.setattr(semaphore, "acquire", acquire_slot)
+        query = asyncio.create_task(client.ask_question_complete("test"))
+        await asyncio.wait_for(queued.wait(), timeout=1)
+        post.assert_not_awaited()
+        advance_query_clock(125)
+
+    result = await asyncio.wait_for(query, timeout=1)
+    assert result.status == "complete"
+    assert result.metrics.model_dump() == {
+        "queue_ms": 125, "total_ms": 175, "first_text_ms": 175, "retry_count": 0,
+    }
+
+
 @pytest.mark.parametrize("wire_format", ["sse", "json"])
 @pytest.mark.parametrize("signal", [
     {"Code": 41, "Msg": ""},
@@ -525,6 +632,9 @@ async def test_queue_and_session_setup_share_one_deadline(client, monkeypatch):
     assert result.status == "failed" and result.error_category == "timeout"
     init.assert_awaited_once()
     assert not stream_started.is_set()
+    assert result.metrics.model_dump() == {
+        "queue_ms": 25_000, "total_ms": 31_000, "first_text_ms": None, "retry_count": 0,
+    }
 
 
 @pytest.mark.parametrize("phase", ["refresh", "init"])
@@ -573,6 +683,7 @@ async def test_deadline_expires_in_backoff_without_retry(client, monkeypatch, re
     result = await asyncio.wait_for(client.ask_question_complete("test", timeout=0.15), timeout=2)
     assert result.status == "failed" and result.error_category == "timeout"
     assert len(waits) == 1 and post.await_count == 1 and response.closed
+    assert result.metrics.retry_count == 0 and result.metrics.first_text_ms is None
 
 
 async def test_python_client_rejects_budget_above_cap(client, monkeypatch):
@@ -593,6 +704,7 @@ async def test_no_text_network_failure_is_retried(client, monkeypatch):
     result = await client.ask_question_complete("test")
     assert result.status == "complete" and post.await_count == 2
     assert client._extract_text_content(result.messages) == "成功"
+    assert result.metrics.retry_count == 1
 
 
 async def test_no_text_exhausted_network_failure_has_category(client, monkeypatch):

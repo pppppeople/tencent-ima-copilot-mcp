@@ -135,6 +135,8 @@ def _answer_tool_result(result: AnswerResult, content: list[TextContent]) -> Ans
     }
     if result.diagnostics is not None:
         structured_content["diagnostics"] = result.diagnostics.model_dump()
+    if result.metrics is not None:
+        structured_content["metrics"] = result.metrics.model_dump()
     return AnswerToolResult(content=content, structured_content=structured_content)
 
 

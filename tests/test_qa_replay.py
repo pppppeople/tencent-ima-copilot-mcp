@@ -173,18 +173,24 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
     pending = deque(steps)
     requests = []
     waits = []
+    now = 100.0
 
     async def replay_request(session, method, url, **kwargs):
+        nonlocal now
         # Strict ordering rejects unexpected requests rather than falling through.
         path, response = pending.popleft()
         assert method == "POST" and str(url) == "https://ima.qq.com" + path
         requests.append((path, kwargs))
+        now += 0.125
         return response
 
     async def record_wait(delay):
+        nonlocal now
         waits.append(delay)
+        now += delay
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", replay_request)
+    monkeypatch.setattr(ima_module, "time", SimpleNamespace(monotonic=lambda: now))
     # Replace only IMA's wait dependency; MCP/asyncio scheduling stays untouched.
     monkeypatch.setattr(
         ima_module,
@@ -221,6 +227,12 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
             ],
             "reference_count": 1,
             "reference_status": "present",
+            "metrics": {
+                "queue_ms": 0,
+                "total_ms": 13_875,
+                "first_text_ms": 13_875,
+                "retry_count": 2,
+            },
         }
         assert [item.text for item in result.content] == [
             "合成回答",

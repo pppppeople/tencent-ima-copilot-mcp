@@ -268,6 +268,19 @@ knowledge_base_id: "7305806844290061"
 - MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error`、`references`、`reference_count`、`reference_status`；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
 - `query_ima.py` / `ima-query` 从结构化状态及 MCP 错误标志判断 `ok`，不再猜测 `[ERROR]` 文本前缀；缺少结果契约时不报成功。JSON 输出保留 `question`、`answer`、`status`、`truncated`、`error_category` 等旧字段，新增 `references`（旧服务未提供时为 `[]`）；部分/失败时 `ok=false`，退出码为 2；调用异常退出码为 1。更新消费方时需配套更新 MCP 服务端，旧服务的无结构化结果不视为完整成功。
 
+#### 查询阶段耗时与重试次数
+
+进入 `ask_question_complete()` 的查询返回 `complete`、`partial` 或 `failed` 时，`AnswerResult`、两个 MCP 问答工具的 `structuredContent` 和 CLI 问答 JSON 都提供 `metrics`。三个耗时从等待问答配额前开始，用 `time.monotonic()` 测量并取整到毫秒。
+
+| 字段 | 含义 |
+| --- | --- |
+| `queue_ms` | 等到获得问答配额或排队超时的耗时 |
+| `total_ms` | 到生成问答结果的总耗时，含排队、会话准备、流读取及实际发生的退避 |
+| `first_text_ms` | 到收到第一段非空白回答正文的耗时，含排队和此前重试。引用、状态帧和空白不计作正文，无正文时为 `null` |
+| `retry_count` | 首次尝试后实际启动的完整问答尝试数，包括瞬态故障重试、`Code=3` 重试和认证恢复后的再次尝试。每次尝试从会话初始化开始计，刷新 Token 或会话初始化自身的内部重试不单列，退避超时而未再次尝试时也不计 |
+
+现有服务日志以 INFO 级别为每个问答终态写入一条「问答耗时与重试统计」，统计对象仅包含上述四个数字或 `null`，无问题正文、回答内容、Cookie 或 BKN。统计无需开启原始 SSE 日志。进入问答前即被拒绝的请求没有 `metrics`，CLI 遇到缺少该字段的响应时输出 `metrics: null`。
+
 #### 错误恢复建议
 
 `AnswerResult`、两个问答工具的 `structuredContent` 和 CLI 问答结果 JSON 都提供 `retryable`（布尔值）、`recovery_action`（固定动作标识或 `null`）与 `suggested_action`（说明或 `null`）。建议由问答终态和错误类别决定，说明使用固定文案，不带凭证或异常原文。现有内部重试与认证流程照常运行，生成建议本身不会发起请求或更新认证。旧服务和框架在工具执行前拒绝的参数错误可能缺少这些字段，CLI 按 `false` / `null` / `null` 处理。
