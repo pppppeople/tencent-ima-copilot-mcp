@@ -256,6 +256,7 @@ knowledge_base_id: "7305806844290061"
 
 - 两个 MCP 问答工具都接受 `0 < timeout <= 300` 的数字。例如，调用 `ask` 时传入 `{"question": "什么是机器学习？", "timeout": 30}`，为这次请求指定 30 秒预算。超出范围会在 MCP 参数校验时被拒绝。直接调用 `ask_question_complete()` 也默认使用 300 秒并校验同一范围。
 - 总预算从等待问答并发配额前开始，排队、认证刷新、会话初始化、流读取和重试退避都使用同一截止时间。预算耗尽会终止当前等待，且不会再发起重试。排队超时返回 `failed` 和 `error_category=timeout`。本地 `ima-query` / `query_ima.py` 的 FastMCP 客户端等待上限为 180 秒，可能先于默认的服务端预算结束。
+- 当取消传到 `ask_question_complete()` 的本地任务时，排队、流读取和 `Code=3` 退避会停止，取消以 `CancelledError` 传回调用方，不触发重试。若已打开 HTTP 响应或取得并发配额，退出时会关闭响应、归还配额，供后续问答使用。配额交接时仍会传递取消。网络断开是否触发 MCP 服务端任务取消取决于传输层和框架。
 - 直接调用 `IMAAPIClient.ask_question(question, session_id=...)` 复用会话时，如果正常读完的 SSE 或 JSON 问答响应没有回答文本，且返回已有的会话失效信号（`41`、`110031`、`token session expired`、`会话已过期`），客户端用现有 `init_session()` 按配置的默认知识库重建一次，用新会话重试同一问题一次。同一个客户端内重叠复用同一旧会话的请求共享重建结果，调用结束后释放这份内存状态。已经收到回答文本、认证失败、传输失败及其他错误均不触发重建。省略 `session_id` 的调用和 `ask_question_complete()` 沿用各自的新会话流程。
 - 一个 HTTP 响应按 `Content-Type` 只选择一次 JSON 或 SSE 解析。SSE 增量消费，支持旧文本格式、引用、跨块 UTF-8 及无末尾换行；不再按 chunk 数重放整段响应。坏帧局部跳过后仍解析后续帧，但最终显式标为解析异常，不能报完整成功。
 - `ask_question_complete()` 返回 `AnswerResult`（原先为消息列表）：`status` 为 `complete` / `partial` / `failed`，另含 `messages`、`references`、`truncated`、`error_category`、`error`。旧文本/参考资料提取函数继续接收 `result.messages`；需要可追溯来源时读取 `result.references`。
@@ -302,7 +303,7 @@ knowledge_base_id: "7305806844290061"
 
 调用方若采纳 `retry_once_after_backoff`，同一原始请求在现有内部重试之外最多补发一次。补发结果即使再次返回该标识，也不能重置这一次的额度。
 
-合成回归位于 `tests/test_stream_results.py` 和 `tests/test_mcp_results.py`，覆盖单次消费、完整性、重试及内存 MCP→CLI 契约。`tests/test_qa_replay.py` 补充一条端到端离线回放：只替换 aiohttp HTTP 请求边界，运行真实的凭证刷新、会话初始化、两次 Code=3 退避及问答流程，最终通过内存 FastMCP 客户端检查回答、来源和结构化结果契约，并核对请求顺序、知识库与会话传递。测试使用隔离环境和假凭证，在 DNS/socket 层阻断网络；注入等待函数记录退避时间，不真实等待，也不重复流解析或结果映射的分支用例。回放响应是合成样本，通过不代表真实 IMA 接入验证。以上测试均不联系真实 IMA、不启动服务。开发验证：
+合成回归位于 `tests/test_stream_results.py` 和 `tests/test_mcp_results.py`，覆盖单次消费、完整性、重试及内存 MCP→CLI 契约。`tests/test_stream_results.py` 也覆盖排队、配额交接、流读取和 `Code=3` 退避期间的任务取消，并验证取消后的下一条查询可正常完成。`tests/test_qa_replay.py` 补充一条端到端离线回放：只替换 aiohttp HTTP 请求边界，运行真实的凭证刷新、会话初始化、两次 Code=3 退避及问答流程，最终通过内存 FastMCP 客户端检查回答、来源和结构化结果契约，并核对请求顺序、知识库与会话传递。测试使用隔离环境和假凭证，在 DNS/socket 层阻断网络；注入等待函数记录退避时间，不真实等待，也不重复流解析或结果映射的分支用例。回放响应是合成样本，通过不代表真实 IMA 接入验证。以上测试均不联系真实 IMA、不启动服务。开发验证：
 
 ```bash
 python -m pytest -q

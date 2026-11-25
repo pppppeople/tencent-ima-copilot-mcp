@@ -1223,7 +1223,17 @@ class IMAAPIClient:
                     raise asyncio.TimeoutError
                 return await operation(*args, **kwargs)
 
-            return await asyncio.wait_for(run(), max(0, deadline - time.monotonic()))
+            # Python 3.11 的 wait_for 可能在子任务同时完成时吞掉外部取消。
+            task = asyncio.create_task(run())
+            try:
+                done, _ = await asyncio.wait((task,), timeout=max(0, deadline - time.monotonic()))
+                if not done:
+                    raise asyncio.TimeoutError
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+            return task.result()
 
         @asynccontextmanager
         async def request_slot():
@@ -1238,7 +1248,7 @@ class IMAAPIClient:
                 await within_deadline(acquire)
                 yield
             finally:
-                # wait_for 在独立任务中获取配额，按实际获取结果释放配额。
+                # 在独立任务中获取配额，按实际获取结果释放配额。
                 if queue_finished_at is None:
                     queue_finished_at = time.monotonic()
                 else:

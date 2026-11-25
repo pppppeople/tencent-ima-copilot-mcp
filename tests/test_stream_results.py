@@ -686,6 +686,127 @@ async def test_deadline_expires_in_backoff_without_retry(client, monkeypatch, re
     assert result.metrics.retry_count == 0 and result.metrics.first_text_ms is None
 
 
+@pytest.mark.parametrize("cancel_on_acquire", [False, True], ids=["queued", "slot-handoff"])
+async def test_query_cancellation_at_queue_releases_slot(client, monkeypatch, cancel_on_acquire):
+    client.config.retry_count = 2
+    post = attach_response(client, monkeypatch, Response([sse(text_frame("下一条回答"))]))
+    semaphore = client._ask_semaphore
+    acquire = semaphore.acquire
+    queued = asyncio.Event()
+
+    async def acquire_slot():
+        queued.set()
+        await acquire()
+        if cancel_on_acquire:
+            # The acquisition finishes in the same loop turn as cancellation.
+            query.cancel()
+
+    async with semaphore:
+        with monkeypatch.context() as patch:
+            patch.setattr(semaphore, "acquire", acquire_slot)
+            query = asyncio.create_task(client.ask_question_complete("取消的查询"))
+            try:
+                await asyncio.wait_for(queued.wait(), timeout=1)
+            except BaseException:
+                query.cancel()
+                await asyncio.gather(query, return_exceptions=True)
+                raise
+            if not cancel_on_acquire:
+                query.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(query, timeout=1)
+                assert semaphore.locked()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(query, timeout=1)
+    client.init_session.assert_not_awaited()
+    post.assert_not_awaited()
+    assert not semaphore.locked()
+
+    result = await asyncio.wait_for(client.ask_question_complete("下一条查询"), timeout=1)
+    assert result.status == "complete"
+    assert client._extract_text_content(result.messages) == "下一条回答"
+    post.assert_awaited_once()
+
+
+async def test_query_cancellation_during_stream_closes_response_without_retry(client, monkeypatch):
+    client.config.retry_count = 2
+    reading = asyncio.Event()
+    reader_finished = asyncio.Event()
+
+    class BlockingResponse(Response):
+        @property
+        async def content(self):
+            reading.set()
+            try:
+                await asyncio.Event().wait()
+                yield sse(text_frame("被取消的回答"))
+            finally:
+                reader_finished.set()
+
+    response = BlockingResponse()
+    post = attach_response(client, monkeypatch, response)
+    post.side_effect = [response, Response([sse(text_frame("下一条回答"))])]
+    query = asyncio.create_task(client.ask_question_complete("取消的查询"))
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=1)
+        assert client._ask_semaphore.locked()
+        assert not response.closed
+    finally:
+        query.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(query, timeout=1)
+
+    assert reader_finished.is_set() and response.closed
+    assert not client._ask_semaphore.locked()
+    client.init_session.assert_awaited_once()
+    post.assert_awaited_once()
+
+    result = await asyncio.wait_for(client.ask_question_complete("下一条查询"), timeout=1)
+    assert result.status == "complete"
+    assert client._extract_text_content(result.messages) == "下一条回答"
+    assert post.await_count == 2
+
+
+async def test_query_cancellation_during_code3_backoff_does_not_retry(client, monkeypatch):
+    from src import ima_client as module
+
+    client.config.retry_count = 2
+    response = Response([sse({"Code": 3})])
+    post = attach_response(client, monkeypatch, response)
+    post.side_effect = [response, Response([sse(text_frame("下一条回答"))])]
+    backing_off = asyncio.Event()
+    backoff_finished = asyncio.Event()
+
+    async def backoff(delay):
+        backing_off.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            backoff_finished.set()
+
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": backoff}))
+    query = asyncio.create_task(client.ask_question_complete("取消的查询"))
+    try:
+        await asyncio.wait_for(backing_off.wait(), timeout=1)
+        assert client._ask_semaphore.locked()
+        assert response.closed
+    finally:
+        query.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(query, timeout=1)
+
+    assert backoff_finished.is_set()
+    assert not client._ask_semaphore.locked()
+    client.init_session.assert_awaited_once()
+    post.assert_awaited_once()
+
+    result = await asyncio.wait_for(client.ask_question_complete("下一条查询"), timeout=1)
+    assert result.status == "complete"
+    assert client._extract_text_content(result.messages) == "下一条回答"
+    assert post.await_count == 2
+
+
 async def test_python_client_rejects_budget_above_cap(client, monkeypatch):
     init = AsyncMock()
     monkeypatch.setattr(client, "init_session", init)
