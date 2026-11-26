@@ -228,7 +228,7 @@ IMA_MCP_URL=http://127.0.0.1:8082/mcp ima-query --check-server
 ```
 
 **特性:**
-- 自动管理会话，无需手动创建
+- 自动使用服务端返回的会话 ID
 - 智能 token 刷新，确保认证有效
 - 内置并发限流（默认 `IMA_ASK_CONCURRENCY_LIMIT=1`）
 - 检测到 `Code=3` 且无文本时自动指数退避重试（最多 2 次）

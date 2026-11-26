@@ -8,7 +8,6 @@ import json
 import random
 import re
 import secrets
-import string
 import time
 import traceback
 import uuid
@@ -479,10 +478,6 @@ class IMAAPIClient:
         """关闭客户端会话"""
         if self.session and not self.session.closed:
             await self.session.close()
-
-    def _generate_session_id(self) -> str:
-        """生成会话 ID"""
-        return ''.join(random.choices(string.ascii_lowercase + string.digits, k=24))
 
     def _generate_temp_uskey(self) -> str:
         """生成临时 uskey"""
