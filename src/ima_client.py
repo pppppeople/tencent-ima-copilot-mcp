@@ -22,7 +22,6 @@ import aiohttp
 from loguru import logger
 from tenacity import (
     AsyncRetrying,
-    RetryError,
     retry,
     stop_after_attempt,
     wait_exponential,
@@ -43,7 +42,6 @@ from .models import (
     TextMessage,
     MediaInfo,
     DeviceInfo,
-    IMAStatus,
     TokenRefreshRequest,
     TokenRefreshResponse,
     InitSessionRequest,

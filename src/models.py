@@ -227,17 +227,6 @@ class AnswerResult(BaseModel):
         return self
 
 
-class IMAResponse(BaseModel):
-    """IMA API 完整响应模型"""
-    code: int = 0
-    msg: str = ""
-    msg_seq_id: str
-    support_mind_map: bool = False
-    intent_report_id: Optional[Dict[str, int]] = None
-    debug_profile: Optional[Dict[str, Any]] = None
-    qa_permission: Optional[Dict[str, Any]] = None
-
-
 class TokenRefreshRequest(BaseModel):
     """Token刷新请求模型"""
     user_id: str
@@ -356,23 +345,6 @@ class IMAConfig(BaseModel):
     def serialize_datetime(self, value: Optional[datetime]) -> Optional[str]:
         """序列化 datetime 为 ISO 格式字符串"""
         return value.isoformat() if value else None
-
-    def is_complete(self) -> bool:
-        """检查配置是否完整（包含所有必需字段）"""
-        return bool(
-            self.x_ima_cookie and
-            self.x_ima_bkn and
-            self.client_id
-        )
-
-
-class IMAStatus(BaseModel):
-    """IMA 状态模型"""
-    is_configured: bool = False
-    is_authenticated: bool = False
-    last_test_time: Optional[datetime] = None
-    error_message: Optional[str] = None
-    session_info: Optional[Dict[str, Any]] = None
 
 
 class KnowledgeQaInfo(BaseModel):

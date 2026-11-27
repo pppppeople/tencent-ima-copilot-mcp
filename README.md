@@ -79,7 +79,7 @@ docker-compose logs -f
 #### 1. 安装依赖
 
 ```bash
-# 推荐使用项目元数据安装运行与开发依赖
+# 本地安装从 pyproject.toml 读取依赖，Docker 构建从 requirements.txt 读取运行依赖
 python -m pip install -e '.[dev]'
 ```
 
@@ -315,7 +315,7 @@ git diff --check
 
 ### 1. `ima://config`
 
-获取当前配置信息（不包含敏感数据）
+查看服务已加载的知识库、超时和重试配置。离线校验本地配置可运行 `ima-query --check-config`。
 
 ### 2. `ima://help`
 

@@ -12,7 +12,7 @@ from loguru import logger
 from pydantic import AliasChoices, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .models import IMAConfig, IMAStatus
+from .models import IMAConfig
 
 
 class AppConfig(BaseSettings):
@@ -231,28 +231,6 @@ class ConfigManager:
             return False, "Missing required environment variable: IMA_KNOWLEDGE_BASE_ID or IMA_KNOWLEDGE_BASE_IDS"
 
         return True, None
-
-    def get_config_status(self) -> IMAStatus:
-        """获取配置状态"""
-        status = IMAStatus()
-
-        # 验证环境变量配置
-        is_valid, error = self.validate_config()
-        if is_valid:
-            config = self.get_config()
-            if config:
-                status.is_configured = True
-                status.session_info = {
-                    'client_id': config.client_id,
-                    'knowledge_base_id': config.knowledge_base_id,
-                    'knowledge_base_ids': config.knowledge_base_ids,
-                    'created_at': config.created_at.isoformat(),
-                    'updated_at': config.updated_at.isoformat() if config.updated_at else None,
-                }
-        else:
-            status.error_message = error or "环境变量配置不完整"
-
-        return status
 
 
 # 全局配置管理器实例
