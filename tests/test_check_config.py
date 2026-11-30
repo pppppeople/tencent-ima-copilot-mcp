@@ -112,6 +112,49 @@ def test_multi_kb_takes_priority_and_unknown_id_is_redacted(monkeypatch, capsys)
     assert "不在当前配置列表" in payload["errors"][0]
 
 
+def test_alias_config_uses_environment_over_file(tmp_path, monkeypatch, capsys):
+    auth(monkeypatch)
+    path = tmp_path / "cli.env"
+    path.write_text("IMA_KNOWLEDGE_BASE_IDS=kb-a,kb-b\nIMA_KB_ALIASES=手册=kb-a\n", encoding="utf-8")
+    monkeypatch.setenv("IMA_ENV_FILE", str(path))
+    assert run_check(monkeypatch, capsys, "--kb", "手册")[0] == 0
+    monkeypatch.setenv("IMA_KB_ALIASES", "guide=kb-b")
+    assert run_check(monkeypatch, capsys, "--kb", "guide")[0] == 0
+    assert run_check(monkeypatch, capsys, "--kb", "手册")[0] == 1
+
+
+@pytest.mark.parametrize("mapping,selected,error", [
+    ("guide=kb-a", "unknown", "未定义为别名"),
+    ("guide=kb-single", "guide", "映射目标 ID 不在当前配置列表内"),
+    ("guide=kb-a, guide =kb-b", "kb-a", "重名别名"),
+    ("guide", "guide", "格式错误"),
+    ("=kb-a", "guide", "格式错误"),
+    ("guide=", "guide", "格式错误"),
+    ("guide==kb-a", "guide", "格式错误"),
+    ("guide=kb-a,", "guide", "格式错误"),
+])
+def test_cli_alias_validation_is_local(monkeypatch, capsys, mapping, selected, error):
+    auth(monkeypatch)
+    monkeypatch.setenv("IMA_KNOWLEDGE_BASE_ID", "kb-single")
+    monkeypatch.setenv("IMA_KNOWLEDGE_BASE_IDS", "kb-a,kb-b")
+    monkeypatch.setenv("IMA_KB_ALIASES", mapping)
+
+    code, check = run_check(monkeypatch, capsys, "--kb", selected)
+    assert code == 1 and not check["ok"]
+    assert error in check["errors"][0]
+    if error != "未定义为别名":
+        assert run_check(monkeypatch, capsys)[0] == 1
+
+    monkeypatch.setattr(sys, "argv", ["query_ima.py", "测试问题", "--kb", selected])
+    with pytest.raises(SystemExit) as result:
+        query_ima.main()
+    assert result.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["error_category"] == "validation"
+    assert payload["error"] == check["errors"][0]
+
+
 @pytest.mark.parametrize("kind", ["missing", "directory", "invalid-utf8", "malformed", "unreadable", "empty"])
 def test_bad_explicit_file(tmp_path, monkeypatch, capsys, kind):
     path = tmp_path / "auth.env"

@@ -275,9 +275,12 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
 
 
 @pytest.fixture
-def compare_replay(monkeypatch, offline_environment):
+def compare_replay(monkeypatch, offline_environment, tmp_path):
     from src import ima_client as ima_module
 
+    env_file = tmp_path / "cli.env"
+    env_file.touch()
+    monkeypatch.setenv("IMA_ENV_FILE", str(env_file))
     monkeypatch.setenv("IMA_KNOWLEDGE_BASE_IDS", "kb-a,kb-fail,kb-b")
     server = importlib.import_module("ima_server_simple")
     monkeypatch.setattr(server, "config_manager", offline_environment)

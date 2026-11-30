@@ -199,8 +199,8 @@ IMA_ENV_FILE="$HOME/.claude/ima/.env" python query_ima.py --check-config
 
 自检仅检查本地输入：认证文件是否存在、可读且为有效 UTF-8 dotenv 文件，
 `IMA_X_IMA_COOKIE`、`IMA_X_IMA_BKN` 是否非空，是否配置知识库，以及指定的
-`--kb` 是否属于生效列表。环境变量覆盖文件同名配置，兼容知识库别名；多知识库列表
-优先于单知识库。未指定 `--kb` 时只检查配置列表，不要求从多个知识库中选择一个。
+`--kb` 是否可解析到生效列表。环境变量覆盖文件同名配置，多知识库列表优先于单知识库。
+未指定 `--kb` 时仍检查别名映射配置，无需从多个知识库中选择一个。
 
 默认读取 `~/.claude/ima/.env`，不自动读取工作目录 `.env`；如需检查其他文件须显式
 设置 `IMA_ENV_FILE`。默认文件缺失时允许仅使用完整环境变量；显式指定的文件缺失、
@@ -208,10 +208,28 @@ IMA_ENV_FILE="$HOME/.claude/ima/.env" python query_ima.py --check-config
 不修改认证配置、不生成认证参数、不初始化 MCP 客户端、不发起任何 HTTP 请求。
 输出为 JSON，成功退出码为 `0`，配置错误为 `1`，`errors` 给出字段或路径选项的错误说明，
 不输出凭证原文。该检查不能验证登录态有效性、知识库远端权限或服务连通性。
-正常问答须提供 `question`，可用 `python query_ima.py "问题" [--kb ID] [--timeout 秒]`。
+正常问答须提供 `question`，可用 `python query_ima.py "问题" [--kb ID或别名] [--timeout 秒]`。
 
 离线覆盖见 `tests/test_check_config.py`：使用假凭证和隔离 home，拦截客户端及网络调用，
 检查退出码、错误脱敏、环境变量与文件不被修改；执行 `python -m pytest -q`。
+
+### CLI 知识库 ID 别名
+
+通过环境变量 `IMA_KB_ALIASES` 配置逗号分隔的 `alias=id` 映射，也可以写入 CLI 读取的
+dotenv 文件。环境变量覆盖文件中的同名值。每项需要一个 `=`，两边去除首尾空白后均须非空。
+别名区分大小写，整个配置留空表示未配置别名。
+
+```bash
+export IMA_KNOWLEDGE_BASE_IDS='kb-a,kb-b'
+export IMA_KB_ALIASES='handbook=kb-a,常见问题=kb-b'
+ima-query --check-config --kb handbook
+ima-query "怎么提交报销？" --kb handbook
+```
+
+CLI 优先匹配已配置的原始 ID，再查别名。所有映射目标都必须属于生效的知识库 ID 列表。
+未知 `--kb`、未配置的映射目标、重名别名或非法格式都会报错。问答在连接 MCP 前返回
+`error_category: "validation"` 并以状态码 `2` 退出，自检在 JSON `errors` 中说明原因并以状态码 `1` 退出。
+别名仅供 CLI 的 `--kb` 使用。MCP 工具和 `--compare-kbs` 继续接收原始 ID。
 
 ### MCP 本地连通性自检（服务已运行时）
 

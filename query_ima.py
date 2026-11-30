@@ -67,6 +67,37 @@ def _config_value(values: dict[str, str | None], *names: str) -> str:
     return ""
 
 
+def _configured_kbs(values: dict[str, str | None]) -> dict[str, list[dict[str, str]]]:
+    from src.config import configured_knowledge_bases
+
+    return configured_knowledge_bases(
+        _config_value(values, "IMA_KNOWLEDGE_BASE_ID", "knowledgeBaseId"),
+        _config_value(values, "IMA_KNOWLEDGE_BASE_IDS", "knowledgeBaseIds"),
+    )
+
+
+def _resolve_kb(
+    selected: str | None, kb_ids: set[str], raw_aliases: str
+) -> str | None:
+    aliases: dict[str, str] = {}
+    if raw_aliases:
+        for entry in raw_aliases.split(","):
+            alias, separator, target = (part.strip() for part in entry.partition("="))
+            if not separator or not alias or not target or "=" in target:
+                raise ValueError("IMA_KB_ALIASES 格式错误，使用 alias=id，多个映射用逗号分隔")
+            if alias in aliases:
+                raise ValueError("IMA_KB_ALIASES 存在重名别名")
+            if target not in kb_ids:
+                raise ValueError("IMA_KB_ALIASES 的映射目标 ID 不在当前配置列表内")
+            aliases[alias] = target
+
+    if selected is None or selected in kb_ids:
+        return selected
+    if selected in aliases:
+        return aliases[selected]
+    raise ValueError("--kb 指定的知识库 ID 不在当前配置列表内，且未定义为别名")
+
+
 def check_config(knowledge_base_id: str | None = None) -> dict[str, Any]:
     """Inspect local inputs only; never initialize clients or write configuration."""
     values, errors = _read_local_config()
@@ -75,16 +106,13 @@ def check_config(knowledge_base_id: str | None = None) -> dict[str, Any]:
         if not _config_value(values, name):
             errors.append(f"缺少必需配置或值为空：{name}")
 
-    single = _config_value(values, "IMA_KNOWLEDGE_BASE_ID", "knowledgeBaseId")
-    multiple = _config_value(values, "IMA_KNOWLEDGE_BASE_IDS", "knowledgeBaseIds")
-    kb_ids = [item.strip() for item in (multiple or single).split(",") if item.strip()]
-    # A list containing only separators is empty, so fall back as ConfigManager does.
-    if not kb_ids:
-        kb_ids = [item.strip() for item in single.split(",") if item.strip()]
+    kb_ids = {kb["id"] for kb in _configured_kbs(values)["knowledge_bases"]}
     if not kb_ids:
         errors.append("缺少知识库配置：IMA_KNOWLEDGE_BASE_ID 或 IMA_KNOWLEDGE_BASE_IDS")
-    elif knowledge_base_id is not None and knowledge_base_id not in kb_ids:
-        errors.append("--kb 指定的知识库 ID 不在当前配置列表内")
+    try:
+        _resolve_kb(knowledge_base_id, kb_ids, _config_value(values, "IMA_KB_ALIASES"))
+    except ValueError as exc:
+        errors.append(str(exc))
 
     return {"ok": not errors, "check_config": True, "errors": errors}
 
@@ -280,7 +308,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Query IMA MCP")
     parser.add_argument("question", nargs="?", help="Question to ask IMA")
     targets = parser.add_mutually_exclusive_group()
-    targets.add_argument("--kb", help="Optional knowledge base ID")
+    targets.add_argument("--kb", help="Optional configured knowledge base ID or alias")
     targets.add_argument(
         "--compare-kbs",
         nargs="+",
@@ -323,12 +351,7 @@ def main() -> None:
             print(json.dumps({"errors": errors}, ensure_ascii=False))
             sys.exit(1)
 
-        from src.config import configured_knowledge_bases
-
-        payload = configured_knowledge_bases(
-            _config_value(values, "IMA_KNOWLEDGE_BASE_ID", "knowledgeBaseId"),
-            _config_value(values, "IMA_KNOWLEDGE_BASE_IDS", "knowledgeBaseIds"),
-        )
+        payload = _configured_kbs(values)
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0)
     if args.check_config:
@@ -362,9 +385,24 @@ def main() -> None:
                 )
             )
         else:
-            payload = asyncio.run(
-                query(args.question, args.kb, output_mode=output_mode, timeout=args.timeout)
-            )
+            kb_id = args.kb
+            try:
+                if kb_id is not None:
+                    values, errors = _read_local_config()
+                    if errors:
+                        raise ValueError(" ".join(errors))
+                    kb_ids = {kb["id"] for kb in _configured_kbs(values)["knowledge_bases"]}
+                    kb_id = _resolve_kb(kb_id, kb_ids, _config_value(values, "IMA_KB_ALIASES"))
+            except ValueError as exc:
+                payload = _query_payload(
+                    args.question,
+                    output_mode=output_mode,
+                    structured={"error_category": "validation", "error": str(exc)},
+                )
+            else:
+                payload = asyncio.run(
+                    query(args.question, kb_id, output_mode=output_mode, timeout=args.timeout)
+                )
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0 if payload["ok"] else 2)
     except Exception as exc:

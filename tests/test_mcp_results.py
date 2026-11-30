@@ -183,11 +183,17 @@ async def test_mcp_rejects_unknown_output_mode(offline_server):
 
 
 @pytest.mark.parametrize("compact", [False, True])
-def test_cli_output_mode(offline_server, monkeypatch, capsys, compact):
+@pytest.mark.parametrize("selected_kb", ["test-kb", "handbook"])
+def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, compact, selected_kb):
+    env_file = tmp_path / "cli.env"
+    env_file.write_text("IMA_KNOWLEDGE_BASE_IDS=test-kb\n")
+    monkeypatch.setenv("IMA_ENV_FILE", str(env_file))
+    monkeypatch.setenv("IMA_KNOWLEDGE_BASE_IDS", "test-kb")
+    monkeypatch.setenv("IMA_KB_ALIASES", "handbook=test-kb")
     parsed = answer()
     ask = AsyncMock(return_value=parsed)
     monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
-    args = ["ima-query", "test", "--kb", "test-kb"]
+    args = ["ima-query", "test", "--kb", selected_kb]
     if compact:
         args.append("--references-first")
     monkeypatch.setattr(sys, "argv", args)
