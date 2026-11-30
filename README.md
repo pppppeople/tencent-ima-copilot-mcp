@@ -208,7 +208,7 @@ IMA_ENV_FILE="$HOME/.claude/ima/.env" python query_ima.py --check-config
 不修改认证配置、不生成认证参数、不初始化 MCP 客户端、不发起任何 HTTP 请求。
 输出为 JSON，成功退出码为 `0`，配置错误为 `1`，`errors` 给出字段或路径选项的错误说明，
 不输出凭证原文。该检查不能验证登录态有效性、知识库远端权限或服务连通性。
-正常问答仍须提供 `question`，用法保持 `python query_ima.py "问题" [--kb ID]`。
+正常问答须提供 `question`，可用 `python query_ima.py "问题" [--kb ID] [--timeout 秒]`。
 
 离线覆盖见 `tests/test_check_config.py`：使用假凭证和隔离 home，拦截客户端及网络调用，
 检查退出码、错误脱敏、环境变量与文件不被修改；执行 `python -m pytest -q`。
@@ -293,6 +293,24 @@ knowledge_base_id: "7305806844290061"
 - `full` 沿用现有文本、结构化字段及 CLI JSON 格式。
 - `references_first` 保留与 `full` 完全相同的结构化 `references`（数量、字段和顺序均一致）。MCP 的 `content` 只返回预览文本块，CLI 的 `answer` 也只包含该预览。预览最多 **500 个 Unicode 字符**（`ANSWER_PREVIEW_MAX_CHARS`，含省略号及适用时的原有「截断」提示）。失败时文本块显示错误提示，同样受此上限约束，结构化 `error` 保留完整内容。
 - `output_limited` 仅在精简模式的问答结果中提供。仅当输出文本因长度上限被缩短时为 `true`。`truncated` 继续表示上游回答未完整接收，两者可同时为 `true`。展示长度限制不影响 `status`、协议 `isError` 或 CLI 退出码。精简模式保留问答状态、错误和恢复建议，CLI 也透传服务端提供的引用计数、引用状态和解析诊断。
+
+#### CLI 多知识库对照查询
+
+```bash
+python query_ima.py "总结处理流程" --timeout 30 --compare-kbs kb-a kb-b
+# 安装后也可使用 ima-query，可加 --references-first
+```
+
+问题放在知识库列表前。CLI 按传入顺序逐个调用现有的 `ask_with_kb`，各 ID 由 MCP 服务端核对。
+`--compare-kbs` 与 `--kb` 互斥。单问答与对照查询均支持 `--timeout`，单位为秒，支持小数，
+范围为 `0 < timeout <= 300`。默认使用服务端的 300 秒预算。对照查询为每个知识库单独计算预算，
+沿用服务端的并发配额和 CLI 的 180 秒客户端等待上限。
+
+JSON 顶层包含 `ok`、`question` 和按查询顺序排列的 `results`。每项由 `knowledge_base_id`
+和原有单问答 JSON 字段组成，包括各自的 `status`、`answer`、`references` 及适用的错误信息。
+如果某个知识库失败或 MCP 调用异常，CLI 记录该项并继续查询后续知识库。所有结果完整时
+`ok=true`、退出码为 `0`；有任一部分回答或失败时 `ok=false`、退出码为 `2`。
+`tests/test_qa_replay.py` 使用假凭证、HTTP 回放和模拟时钟验证对照输出、单库失败隔离与超时预算。
 
 #### 查询阶段耗时与重试次数
 

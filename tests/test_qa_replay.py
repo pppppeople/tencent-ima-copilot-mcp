@@ -1,16 +1,21 @@
-"""One offline HTTP → real IMA workflow → in-memory MCP contract replay."""
+"""Offline HTTP → real IMA workflow → in-memory MCP contract replays."""
 
 import asyncio
 import importlib
 import json
 import os
 import socket
+import sys
 from collections import deque
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import aiohttp
+import httpx
 import pytest
 from fastmcp import Client
+
+import query_ima
 
 
 class ReplayResponse:
@@ -262,3 +267,158 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
     finally:
         if server.ima_client is not None:
             await server.ima_client.close()
+
+
+@pytest.fixture
+def compare_replay(monkeypatch, offline_environment):
+    from src import ima_client as ima_module
+
+    monkeypatch.setenv("IMA_KNOWLEDGE_BASE_IDS", "kb-a,kb-fail,kb-b")
+    server = importlib.import_module("ima_server_simple")
+    monkeypatch.setattr(server, "config_manager", offline_environment)
+    monkeypatch.setattr(server, "ima_client", None)
+    monkeypatch.setattr(query_ima, "mcp_transport", lambda url: server.mcp)
+    events = []
+    slow_kbs = set()
+    now = 100.0
+
+    async def replay_request(session, method, url, **kwargs):
+        nonlocal now
+        endpoint = urlsplit(str(url))
+        assert method == "POST"
+        assert (endpoint.scheme, endpoint.netloc) == ("https", "ima.qq.com")
+        if endpoint.path == "/cgi-bin/auth_login/refresh":
+            return ReplayResponse(payload={
+                "code": 0, "msg": "ok", "token": "replay-access",
+                "token_valid_time": "7200",
+            })
+        now += 0.125
+        if endpoint.path == "/cgi-bin/session_logic/init_session":
+            kb_id = kwargs["json"]["knowledgeBaseInfoWithFolder"]["knowledgeBaseId"]
+            events.append(("init", kb_id))
+            if kb_id in slow_kbs:
+                now += 1.25
+            return ReplayResponse(payload={
+                "code": 0, "msg": "ok", "session_id": f"session-{kb_id}",
+            })
+        assert endpoint.path == "/cgi-bin/assistant/qa"
+        kb_id = kwargs["json"]["session_id"].removeprefix("session-")
+        assert kwargs["json"]["question"] == "对照问题"
+        events.append(("qa", kb_id))
+        if kb_id == "kb-fail":
+            return ReplayResponse(frames=[{"Code": 17, "Msg": "synthetic failure"}])
+        source = {
+            "id": f"ref-{kb_id}",
+            "type": 1,
+            "title": f"{kb_id} 的来源",
+            "jump_url": f"https://example.test/{kb_id}",
+        }
+        return ReplayResponse(frames=[
+            {
+                "Type": "blockMessage",
+                "Data": {"text_message": {"Text": f"{kb_id} 的回答 " * 100}},
+            },
+            {"Type": "fileList", "Data": {"file_list": {"files": [source]}}},
+        ])
+
+    async def forbid_wait(delay):
+        pytest.fail(f"Unexpected replay wait: {delay}")
+
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", replay_request)
+    monkeypatch.setattr(ima_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(
+        ima_module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": forbid_wait})
+    )
+    def run(capsys, *args):
+        try:
+            return run_query_cli(monkeypatch, capsys, *args)
+        finally:
+            if server.ima_client is not None:
+                asyncio.run(server.ima_client.close())
+                server.ima_client = None
+
+    return run, server, events, slow_kbs
+
+
+def run_query_cli(monkeypatch, capsys, *args):
+    monkeypatch.setattr(sys, "argv", ["query_ima.py", "对照问题", *args])
+    with pytest.raises(SystemExit) as exc:
+        query_ima.main()
+    return exc.value.code, capsys.readouterr()
+
+
+@pytest.mark.parametrize("mode", [(), ("--references-first",)])
+def test_compare_cli_matches_single_results(capsys, compare_replay, mode):
+    run, _, events, _ = compare_replay
+    kb_ids = ["kb-b", "kb-fail", "kb-a"]
+    code, output = run(capsys, "--compare-kbs", *kb_ids, *mode)
+    payload = json.loads(output.out)
+
+    assert code == 2
+    assert payload["ok"] is False and payload["question"] == "对照问题"
+    assert events == [(step, kb_id) for kb_id in kb_ids for step in ("init", "qa")]
+    results = payload["results"]
+    assert [result["knowledge_base_id"] for result in results] == kb_ids
+    for result, kb_id in zip(results, kb_ids):
+        single_code, single_output = run(capsys, "--kb", kb_id, *mode)
+        assert result == {"knowledge_base_id": kb_id, **json.loads(single_output.out)}
+        if kb_id == "kb-fail":
+            assert single_code == 2 and result["status"] == "failed"
+            assert result["error_category"] == "api" and "17" in result["error"]
+            assert result["references"] == []
+        else:
+            assert single_code == 0 and result["status"] == "complete"
+            assert result["answer"].startswith(f"{kb_id} 的回答")
+            assert [ref["source_id"] for ref in result["references"]] == [f"ref-{kb_id}"]
+            if mode:
+                assert result["output_limited"] is True
+
+
+def test_compare_cli_timeout_applies_to_each_kb(capsys, compare_replay):
+    run, _, events, slow_kbs = compare_replay
+    slow_kbs.add("kb-a")
+    code, output = run(capsys, "--timeout", "0.75", "--compare-kbs", "kb-a", "kb-b")
+    timed_out, completed = json.loads(output.out)["results"]
+    assert code == 2
+    assert timed_out["status"] == "failed"
+    assert timed_out["error_category"] == "timeout" and timed_out["error"]
+    assert completed["status"] == "complete"
+    assert events == [("init", "kb-a"), ("init", "kb-b"), ("qa", "kb-b")]
+
+    code, output = run(capsys, "--compare-kbs", "kb-a", "kb-b")
+    assert code == 0 and json.loads(output.out)["ok"] is True
+
+
+def test_compare_cli_continues_after_mcp_connection_error(monkeypatch, capsys, compare_replay):
+    run, server, events, _ = compare_replay
+    transports = iter((server.mcp, None, server.mcp))
+
+    def mcp_transport(url):
+        transport = next(transports)
+        if transport is None:
+            raise httpx.ConnectError("synthetic MCP disconnect")
+        return transport
+
+    monkeypatch.setattr(query_ima, "mcp_transport", mcp_transport)
+    code, output = run(capsys, "--compare-kbs", "kb-a", "kb-fail", "kb-b")
+    results = json.loads(output.out)["results"]
+    assert code == 2
+    assert [result["status"] for result in results] == ["complete", "failed", "complete"]
+    assert results[1]["knowledge_base_id"] == "kb-fail"
+    assert results[1]["error"] == "synthetic MCP disconnect"
+    assert results[1]["error_category"] == "network"
+    assert results[1]["answer"] == "" and results[1]["references"] == []
+    assert events == [("init", "kb-a"), ("qa", "kb-a"), ("init", "kb-b"), ("qa", "kb-b")]
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1", "301", "nan"])
+def test_compare_cli_rejects_invalid_timeout_before_mcp(monkeypatch, capsys, timeout):
+    def forbid_mcp(url):
+        pytest.fail("Invalid timeout reached MCP")
+
+    monkeypatch.setattr(query_ima, "mcp_transport", forbid_mcp)
+    code, output = run_query_cli(
+        monkeypatch, capsys, "--timeout", timeout, "--compare-kbs", "kb-a", "kb-b",
+    )
+    assert code == 2
+    assert output.out == "" and "timeout" in output.err

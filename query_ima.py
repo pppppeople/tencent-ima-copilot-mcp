@@ -19,6 +19,9 @@ from urllib.parse import urlsplit
 import httpx
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
+from mcp import McpError
+
+from src.ima_client import MAX_ASK_TIMEOUT
 
 DEFAULT_MCP_URL = "http://127.0.0.1:8081/mcp"
 MCP_URL = os.environ.get("IMA_MCP_URL", DEFAULT_MCP_URL)
@@ -163,31 +166,23 @@ def content_to_text(result: Any) -> str:
     return "\n\n".join(parts).strip()
 
 
-async def query(
+def _query_payload(
     question: str,
-    knowledge_base_id: str | None = None,
     *,
     output_mode: Literal["full", "references_first"] = "full",
+    answer: str = "",
+    structured: dict[str, Any] | None = None,
+    is_error: bool = False,
 ) -> dict[str, Any]:
-    tool = "ask"
-    params = {"question": question}
-    if knowledge_base_id:
-        tool = "ask_with_kb"
-        params["knowledge_base_id"] = knowledge_base_id
-    if output_mode != "full":
-        params["output_mode"] = output_mode
-    async with Client(mcp_transport(MCP_URL), timeout=180) as client:
-        result = await client.call_tool(tool, params, raise_on_error=False)
-    text = content_to_text(result)
-    structured = getattr(result, "structured_content", None) or {}
+    structured = structured or {}
     status = structured.get("status", "failed")
     ok = (
         status == "complete"
         and structured.get("ok") is True
-        and not bool(getattr(result, "is_error", False))
+        and not is_error
     )
     payload = {
-        "ok": ok, "question": question, "answer": text,
+        "ok": ok, "question": question, "answer": answer,
         "status": status, "truncated": bool(structured.get("truncated", False)),
         "error_category": structured.get("error_category"),
         "retryable": structured.get("retryable") is True,
@@ -206,10 +201,92 @@ async def query(
     return payload
 
 
+async def query(
+    question: str,
+    knowledge_base_id: str | None = None,
+    *,
+    output_mode: Literal["full", "references_first"] = "full",
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    tool = "ask"
+    params: dict[str, Any] = {"question": question}
+    if knowledge_base_id is not None:
+        tool = "ask_with_kb"
+        params["knowledge_base_id"] = knowledge_base_id
+    if output_mode != "full":
+        params["output_mode"] = output_mode
+    if timeout is not None:
+        params["timeout"] = timeout
+    async with Client(mcp_transport(MCP_URL), timeout=180) as client:
+        result = await client.call_tool(tool, params, raise_on_error=False)
+    return _query_payload(
+        question,
+        output_mode=output_mode,
+        answer=content_to_text(result),
+        structured=getattr(result, "structured_content", None),
+        is_error=bool(getattr(result, "is_error", False)),
+    )
+
+
+async def compare_kbs(
+    question: str,
+    knowledge_base_ids: list[str],
+    *,
+    output_mode: Literal["full", "references_first"] = "full",
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    results = []
+    for knowledge_base_id in knowledge_base_ids:
+        try:
+            result = await query(
+                question, knowledge_base_id, output_mode=output_mode, timeout=timeout
+            )
+        except Exception as exc:
+            error_category = None
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or (
+                isinstance(exc, McpError) and exc.error.code == httpx.codes.REQUEST_TIMEOUT
+            ):
+                error_category = "timeout"
+            elif isinstance(exc, httpx.RequestError):
+                error_category = "network"
+            result = _query_payload(
+                question,
+                output_mode=output_mode,
+                structured={
+                    "error": str(exc) or type(exc).__name__,
+                    "error_category": error_category,
+                },
+            )
+        results.append({"knowledge_base_id": knowledge_base_id, **result})
+    return {
+        "ok": all(result["ok"] for result in results),
+        "question": question,
+        "results": results,
+    }
+
+
+def _parse_timeout(value: str) -> float:
+    try:
+        timeout = float(value)
+        if 0 < timeout <= MAX_ASK_TIMEOUT:
+            return timeout
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(f"timeout 必须大于 0 且不超过 {MAX_ASK_TIMEOUT} 秒")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Query IMA MCP")
     parser.add_argument("question", nargs="?", help="Question to ask IMA")
-    parser.add_argument("--kb", help="Optional knowledge base ID")
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument("--kb", help="Optional knowledge base ID")
+    targets.add_argument(
+        "--compare-kbs",
+        nargs="+",
+        metavar="ID",
+        help="Compare knowledge bases in the specified order (put question first)",
+    )
+    parser.add_argument("--timeout", type=_parse_timeout, help="Per-answer budget in seconds")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument(
         "--references-first",
@@ -232,6 +309,10 @@ def main() -> None:
         help="List locally configured knowledge bases without HTTP requests",
     )
     args = parser.parse_args()
+
+    if args.list_kbs or args.check_config or args.check_server:
+        if args.compare_kbs is not None or args.timeout is not None:
+            parser.error("--compare-kbs 和 --timeout 仅用于问答")
 
     if args.list_kbs:
         if args.question is not None or args.kb is not None:
@@ -273,7 +354,16 @@ def main() -> None:
 
     try:
         output_mode = "references_first" if args.references_first else "full"
-        payload = asyncio.run(query(args.question, args.kb, output_mode=output_mode))
+        if args.compare_kbs is not None:
+            payload = asyncio.run(
+                compare_kbs(
+                    args.question, args.compare_kbs, output_mode=output_mode, timeout=args.timeout
+                )
+            )
+        else:
+            payload = asyncio.run(
+                query(args.question, args.kb, output_mode=output_mode, timeout=args.timeout)
+            )
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0 if payload["ok"] else 2)
     except Exception as exc:
