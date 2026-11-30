@@ -9,7 +9,7 @@ import asyncio
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
@@ -22,6 +22,8 @@ from src.ima_client import MAX_ASK_TIMEOUT, IMAAPIClient
 from src.models import AnswerResult
 
 AskTimeout = Annotated[float, Field(gt=0, le=MAX_ASK_TIMEOUT, strict=True)]
+AnswerOutputMode = Literal["full", "references_first"]
+ANSWER_PREVIEW_MAX_CHARS = 500
 
 # 配置详细的调试日志
 app_config = get_app_config()
@@ -119,7 +121,12 @@ class AnswerToolResult(ToolResult):
         )
 
 
-def _answer_tool_result(result: AnswerResult, content: list[TextContent]) -> AnswerToolResult:
+def _answer_tool_result(
+    result: AnswerResult,
+    response: str,
+    output_mode: AnswerOutputMode,
+    reference_text: str = "",
+) -> AnswerToolResult:
     structured_content = {
         "ok": result.status == "complete",
         "status": result.status,
@@ -137,36 +144,51 @@ def _answer_tool_result(result: AnswerResult, content: list[TextContent]) -> Ans
         structured_content["diagnostics"] = result.diagnostics.model_dump()
     if result.metrics is not None:
         structured_content["metrics"] = result.metrics.model_dump()
+
+    suffix = ""
+    if result.status == "partial":
+        suffix = f"\n\n[截断] 回答未完整接收（{result.error_category}）。"
+    if output_mode == "references_first":
+        preview_budget = ANSWER_PREVIEW_MAX_CHARS - len(suffix)
+        output_limited = len(response) > preview_budget
+        if output_limited:
+            response = response[:preview_budget - 1] + "…"
+        structured_content["output_limited"] = output_limited
+
+    content = [TextContent(type="text", text=response + suffix)]
+    if reference_text:
+        content.append(TextContent(type="text", text=reference_text))
     return AnswerToolResult(content=content, structured_content=structured_content)
 
 
-def _failed_answer(error: str, category: str) -> AnswerToolResult:
+def _failed_answer(error: str, category: str, output_mode: AnswerOutputMode) -> AnswerToolResult:
     result = AnswerResult(status="failed", error=error, error_category=category)
-    return _answer_tool_result(result, [TextContent(type="text", text=error)])
+    return _answer_tool_result(result, error, output_mode)
 
 
 async def _ask_with_target_kb(
-    question: str, knowledge_base_id: str, timeout: float,
+    question: str, knowledge_base_id: str, timeout: float, output_mode: AnswerOutputMode,
 ) -> AnswerToolResult:
     """执行一次指定知识库的问答，并显式交付完整性和错误类别。"""
     if not question or not question.strip():
-        return _failed_answer("问题不能为空", "validation")
+        return _failed_answer("问题不能为空", "validation", output_mode)
     valid, error = _validate_knowledge_base_id(knowledge_base_id)
     if not valid:
-        return _failed_answer(error, "validation")
+        return _failed_answer(error, "validation", output_mode)
 
     try:
         result = await ima_client.ask_question_complete(
             question, timeout=timeout, knowledge_base_id=knowledge_base_id.strip()
         )
-        response = ima_client._extract_text_content(result.messages) if result.messages else ""
         if result.status == "failed":
-            return _answer_tool_result(result, [TextContent(type="text", text=result.error or "询问失败")])
-        if result.status == "partial":
-            response += f"\n\n[截断] 回答未完整接收（{result.error_category}）。"
-        content = [TextContent(type="text", text=response)]
+            return _answer_tool_result(result, result.error or "询问失败", output_mode)
+
+        response = ima_client._extract_text_content(result.messages) if result.messages else ""
+        if output_mode == "references_first":
+            return _answer_tool_result(result, response, output_mode)
 
         # 完整回答沿用原有文本及参考资料格式。
+        ref_text = ""
         knowledge_info = ima_client._extract_knowledge_info(result.messages)
         if knowledge_info:
             ref_text = "### 📚 参考资料\n\n"
@@ -179,11 +201,10 @@ async def _ask_with_target_kb(
                 if intro:
                     ref_text += f"   > {intro}\n"
                 ref_text += "\n"
-            content.append(TextContent(type="text", text=ref_text))
-        return _answer_tool_result(result, content)
+        return _answer_tool_result(result, response, output_mode, ref_text)
     except Exception as exc:
         logger.error("询问 IMA 时发生错误", error_category=type(exc).__name__)
-        return _failed_answer("询问 IMA 失败", IMAAPIClient._error_category(exc))
+        return _failed_answer("询问 IMA 失败", IMAAPIClient._error_category(exc), output_mode)
 
 
 
@@ -218,12 +239,15 @@ async def ensure_client_ready():
 
 
 @mcp.tool()
-async def ask(question: str, timeout: AskTimeout = MAX_ASK_TIMEOUT) -> ToolResult:
+async def ask(
+    question: str, timeout: AskTimeout = MAX_ASK_TIMEOUT, output_mode: AnswerOutputMode = "full",
+) -> ToolResult:
     """向腾讯 IMA 知识库询问任何问题
 
     Args:
         question: 要询问的问题
         timeout: 单次问答总预算（秒），包含排队，默认 300 秒
+        output_mode: full（默认）返回完整回答，references_first 返回完整引用及回答预览
 
     Returns:
         IMA 知识库的回答
@@ -238,7 +262,7 @@ async def ask(question: str, timeout: AskTimeout = MAX_ASK_TIMEOUT) -> ToolResul
     with logger.contextualize(request_id=request_id):
         # 确保客户端已初始化
         if not await ensure_client_ready():
-            return _failed_answer("IMA 客户端初始化失败，请检查配置", "configuration")
+            return _failed_answer("IMA 客户端初始化失败，请检查配置", "configuration", output_mode)
 
         if _is_multi_knowledge_base_mode():
             kb_ids = _get_knowledge_base_ids()
@@ -246,17 +270,19 @@ async def ask(question: str, timeout: AskTimeout = MAX_ASK_TIMEOUT) -> ToolResul
                 "当前为多知识库模式，请使用 ask_with_kb 并传入 knowledge_base_id。"
                 f"可用值: {', '.join(kb_ids)}",
                 "validation",
+                output_mode,
             )
 
         logger.debug("🔍 ask 工具调用", question_length=len(question))
 
         default_kb_id = _get_knowledge_base_ids()[0]
-        return await _ask_with_target_kb(question, default_kb_id, timeout)
+        return await _ask_with_target_kb(question, default_kb_id, timeout, output_mode)
 
 
 @mcp.tool()
 async def ask_with_kb(
     question: str, knowledge_base_id: str, timeout: AskTimeout = MAX_ASK_TIMEOUT,
+    output_mode: AnswerOutputMode = "full",
 ) -> ToolResult:
     """向指定知识库询问问题（多知识库模式使用）
 
@@ -264,6 +290,7 @@ async def ask_with_kb(
         question: 要询问的问题
         knowledge_base_id: 目标知识库 ID（必须在配置的知识库列表中）
         timeout: 单次问答总预算（秒），包含排队，默认 300 秒
+        output_mode: full（默认）返回完整回答，references_first 返回完整引用及回答预览
 
     Returns:
         IMA 知识库的回答
@@ -273,14 +300,14 @@ async def ask_with_kb(
     request_id = str(uuid.uuid4())[:8]
     with logger.contextualize(request_id=request_id):
         if not await ensure_client_ready():
-            return _failed_answer("IMA 客户端初始化失败，请检查配置", "configuration")
+            return _failed_answer("IMA 客户端初始化失败，请检查配置", "configuration", output_mode)
 
         logger.debug(
             "🔍 ask_with_kb 工具调用",
             question_length=len(question),
             knowledge_base_id=knowledge_base_id,
         )
-        return await _ask_with_target_kb(question, knowledge_base_id, timeout)
+        return await _ask_with_target_kb(question, knowledge_base_id, timeout, output_mode)
 
 
 @mcp.tool()

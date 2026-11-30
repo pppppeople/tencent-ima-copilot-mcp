@@ -2,9 +2,13 @@
 
 import asyncio
 import importlib
+import json
+import socket
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 from fastmcp import Client
 
@@ -42,6 +46,22 @@ def server(monkeypatch, tmp_path):
     return module
 
 
+@pytest.fixture
+def offline_server(monkeypatch, server):
+    attempts = []
+
+    def deny_network(*args, **kwargs):
+        attempts.append(True)
+        raise AssertionError("Network access is forbidden in the MCP output tests")
+
+    monkeypatch.setattr(socket, "getaddrinfo", deny_network)
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    monkeypatch.setattr(query_ima, "mcp_transport", lambda url: server.mcp)
+    yield server
+    assert attempts == []
+
+
 def answer(status="complete", category=None, *, source_ids=("test-ref",), with_text=True):
     messages = []
     if with_text:
@@ -59,6 +79,136 @@ def answer(status="complete", category=None, *, source_ids=("test-ref",), with_t
         truncated=status == "partial", error_category=category,
         error="回答已截断，未完整接收" if status == "partial" else ("合成失败" if status == "failed" else None),
     )
+
+
+@pytest.mark.parametrize("tool, params", [
+    ("ask", {"question": "test"}),
+    ("ask_with_kb", {"question": "test", "knowledge_base_id": "test-kb"}),
+])
+async def test_output_modes_keep_full_result_and_references(offline_server, monkeypatch, tool, params):
+    limit = offline_server.ANSWER_PREVIEW_MAX_CHARS
+    body = "答" * limit + "末尾"
+    parsed = answer(source_ids=("first", "second", "first"), with_text=False)
+    parsed.messages.append(TextMessage(type=MessageType.TEXT, content=body, text=body))
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
+
+    async with Client(offline_server.mcp) as client:
+        default = await client.call_tool(tool, params)
+        full = await client.call_tool(tool, {**params, "output_mode": "full"})
+        compact = await client.call_tool(tool, {**params, "output_mode": "references_first"})
+
+    assert full.structured_content == default.structured_content
+    assert full.content == default.content
+    assert [item.text for item in full.content] == [
+        body,
+        "### 📚 参考资料\n\n" + "".join(
+            f"{order}. **合成资料**\n   > 合成简介\n\n" for order in range(1, 4)
+        ),
+    ]
+    assert "output_limited" not in full.structured_content
+    assert compact.structured_content == {**full.structured_content, "output_limited": True}
+    assert compact.structured_content["reference_count"] == 2
+    assert [item.text for item in compact.content] == [body[:limit - 1] + "…"]
+    assert not compact.is_error and compact.structured_content["status"] == "complete"
+    assert compact.structured_content["truncated"] is False
+
+
+@pytest.mark.parametrize("output_limited", [False, True])
+async def test_references_first_distinguishes_network_truncation(
+    offline_server, monkeypatch, output_limited,
+):
+    limit = offline_server.ANSWER_PREVIEW_MAX_CHARS
+    body = "答" * limit if output_limited else "已有回答"
+    suffix = "\n\n[截断] 回答未完整接收（network）。"
+
+    async def interrupted_stream(*args, **kwargs):
+        yield TextMessage(type=MessageType.TEXT, content=body, text=body)
+        raise aiohttp.ClientConnectionError("synthetic disconnect")
+
+    ima = offline_server.ima_client
+    monkeypatch.setattr(ima, "init_session", AsyncMock(return_value="test-session"))
+    monkeypatch.setattr(ima, "_ask_question_once", interrupted_stream)
+    payload = await query_ima.query("test", output_mode="references_first")
+
+    assert payload["ok"] is False and payload["status"] == "partial"
+    assert payload["error_category"] == "network" and payload["truncated"] is True
+    assert payload["output_limited"] is output_limited
+    expected_body = body[:limit - len(suffix) - 1] + "…" if output_limited else body
+    assert payload["answer"] == expected_body + suffix
+
+
+async def test_references_first_keeps_failed_result_metadata(offline_server, monkeypatch):
+    limit = offline_server.ANSWER_PREVIEW_MAX_CHARS
+    parsed = answer("failed", "parse", with_text=False)
+    parsed.error = "合成错误" * limit
+    parsed.diagnostics = SSEParseDiagnostics(frames_total=1, frames_invalid=1, last_event="invalid_json")
+    parsed.metrics = QueryMetrics(queue_ms=8, total_ms=40, first_text_ms=None, retry_count=0)
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
+
+    async with Client(offline_server.mcp) as client:
+        params = {"question": "test"}
+        full = await client.call_tool("ask", params, raise_on_error=False)
+        compact = await client.call_tool(
+            "ask", {**params, "output_mode": "references_first"}, raise_on_error=False,
+        )
+    assert full.is_error and compact.is_error
+    assert compact.structured_content == {**full.structured_content, "output_limited": True}
+    assert [item.text for item in compact.content] == [parsed.error[:limit - 1] + "…"]
+
+    payload = await query_ima.query("test", output_mode="references_first")
+    for key, value in compact.structured_content.items():
+        assert payload[key] == value
+
+
+async def test_references_first_keeps_validation_metadata(offline_server):
+    async with Client(offline_server.mcp) as client:
+        result = await client.call_tool(
+            "ask", {"question": "", "output_mode": "references_first"}, raise_on_error=False,
+        )
+    assert result.is_error
+    assert result.structured_content["status"] == "failed"
+    assert result.structured_content["error_category"] == "validation"
+    assert result.structured_content["error"] == "问题不能为空"
+    assert result.structured_content["output_limited"] is False
+    assert result.structured_content["truncated"] is False
+
+
+async def test_mcp_rejects_unknown_output_mode(offline_server):
+    async with Client(offline_server.mcp) as client:
+        result = await client.call_tool(
+            "ask", {"question": "test", "output_mode": "unknown"}, raise_on_error=False,
+        )
+    assert result.is_error and "output_mode" in result.content[0].text
+    offline_server.ensure_client_ready.assert_not_awaited()
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_cli_output_mode(offline_server, monkeypatch, capsys, compact):
+    parsed = answer()
+    ask = AsyncMock(return_value=parsed)
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
+    args = ["ima-query", "test", "--kb", "test-kb"]
+    if compact:
+        args.append("--references-first")
+    monkeypatch.setattr(sys, "argv", args)
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+    assert exited.value.code == 0
+    ask.assert_awaited_once_with("test", timeout=300, knowledge_base_id="test-kb")
+
+    expected = {
+        "ok": True, "question": "test", "answer": "第一行\n\n第二行。",
+        "status": "complete", "truncated": False, "error_category": None,
+        "retryable": False, "recovery_action": None, "suggested_action": None,
+        "references": [{"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1}],
+        "metrics": None,
+    }
+    if compact:
+        expected.update(output_limited=False, reference_count=1, reference_status="present")
+    else:
+        expected["answer"] += "\n\n### 📚 参考资料\n\n1. **合成资料**\n   > 合成简介"
+    assert capsys.readouterr().out == json.dumps(expected, ensure_ascii=False) + "\n"
 
 
 @pytest.mark.parametrize(

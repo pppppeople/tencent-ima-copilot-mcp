@@ -13,7 +13,7 @@ import sys
 from functools import partial
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -163,16 +163,21 @@ def content_to_text(result: Any) -> str:
     return "\n\n".join(parts).strip()
 
 
-async def query(question: str, knowledge_base_id: str | None = None) -> dict[str, Any]:
+async def query(
+    question: str,
+    knowledge_base_id: str | None = None,
+    *,
+    output_mode: Literal["full", "references_first"] = "full",
+) -> dict[str, Any]:
+    tool = "ask"
+    params = {"question": question}
+    if knowledge_base_id:
+        tool = "ask_with_kb"
+        params["knowledge_base_id"] = knowledge_base_id
+    if output_mode != "full":
+        params["output_mode"] = output_mode
     async with Client(mcp_transport(MCP_URL), timeout=180) as client:
-        if knowledge_base_id:
-            result = await client.call_tool(
-                "ask_with_kb",
-                {"question": question, "knowledge_base_id": knowledge_base_id},
-                raise_on_error=False,
-            )
-        else:
-            result = await client.call_tool("ask", {"question": question}, raise_on_error=False)
+        result = await client.call_tool(tool, params, raise_on_error=False)
     text = content_to_text(result)
     structured = getattr(result, "structured_content", None) or {}
     status = structured.get("status", "failed")
@@ -193,6 +198,11 @@ async def query(question: str, knowledge_base_id: str | None = None) -> dict[str
     }
     if not ok:
         payload["error"] = structured.get("error") or "MCP 未返回完整成功结果"
+    if output_mode == "references_first":
+        payload["output_limited"] = structured.get("output_limited") is True
+        for field in ("reference_count", "reference_status", "diagnostics"):
+            if field in structured:
+                payload[field] = structured[field]
     return payload
 
 
@@ -201,6 +211,11 @@ def main() -> None:
     parser.add_argument("question", nargs="?", help="Question to ask IMA")
     parser.add_argument("--kb", help="Optional knowledge base ID")
     checks = parser.add_mutually_exclusive_group()
+    checks.add_argument(
+        "--references-first",
+        action="store_true",
+        help="Return full references and a short answer preview",
+    )
     checks.add_argument(
         "--check-config",
         action="store_true",
@@ -257,7 +272,8 @@ def main() -> None:
         parser.error("必须提供 question，或使用 --list-kbs、--check-config 或 --check-server")
 
     try:
-        payload = asyncio.run(query(args.question, args.kb))
+        output_mode = "references_first" if args.references_first else "full"
+        payload = asyncio.run(query(args.question, args.kb, output_mode=output_mode))
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0 if payload["ok"] else 2)
     except Exception as exc:

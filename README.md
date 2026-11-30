@@ -286,6 +286,14 @@ knowledge_base_id: "7305806844290061"
 - MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error`、`references`、`reference_count`、`reference_status`；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
 - `query_ima.py` / `ima-query` 从结构化状态及 MCP 错误标志判断 `ok`，不再猜测 `[ERROR]` 文本前缀；缺少结果契约时不报成功。JSON 输出保留 `question`、`answer`、`status`、`truncated`、`error_category` 等旧字段，新增 `references`（旧服务未提供时为 `[]`）；部分/失败时 `ok=false`，退出码为 2；调用异常退出码为 1。更新消费方时需配套更新 MCP 服务端，旧服务的无结构化结果不视为完整成功。
 
+#### 可选的引用优先精简输出
+
+两个 MCP 问答工具都接受 `output_mode`，取值为 `full`（默认）或 `references_first`。CLI 可用 `--references-first`，例如 `ima-query "总结知识库内容" --kb kb-example --references-first`。
+
+- `full` 沿用现有文本、结构化字段及 CLI JSON 格式。
+- `references_first` 保留与 `full` 完全相同的结构化 `references`（数量、字段和顺序均一致）。MCP 的 `content` 只返回预览文本块，CLI 的 `answer` 也只包含该预览。预览最多 **500 个 Unicode 字符**（`ANSWER_PREVIEW_MAX_CHARS`，含省略号及适用时的原有「截断」提示）。失败时文本块显示错误提示，同样受此上限约束，结构化 `error` 保留完整内容。
+- `output_limited` 仅在精简模式的问答结果中提供。仅当输出文本因长度上限被缩短时为 `true`。`truncated` 继续表示上游回答未完整接收，两者可同时为 `true`。展示长度限制不影响 `status`、协议 `isError` 或 CLI 退出码。精简模式保留问答状态、错误和恢复建议，CLI 也透传服务端提供的引用计数、引用状态和解析诊断。
+
 #### 查询阶段耗时与重试次数
 
 进入 `ask_question_complete()` 的查询返回 `complete`、`partial` 或 `failed` 时，`AnswerResult`、两个 MCP 问答工具的 `structuredContent` 和 CLI 问答 JSON 都提供 `metrics`。三个耗时从等待问答配额前开始，用 `time.monotonic()` 测量并取整到毫秒。
