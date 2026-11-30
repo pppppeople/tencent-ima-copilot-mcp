@@ -13,7 +13,7 @@ from loguru import logger
 from pydantic import AliasChoices, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .models import IMAConfig
+from .models import DEFAULT_ASK_QUEUE_LIMIT, IMAConfig
 
 
 def _parse_knowledge_base_ids(raw_value: Optional[str]) -> List[str]:
@@ -55,6 +55,7 @@ class AppConfig(BaseSettings):
     request_timeout: int = 30
     retry_count: int = 3
     ask_concurrency_limit: int = 1
+    ask_queue_limit: int = Field(DEFAULT_ASK_QUEUE_LIMIT, ge=0)
     proxy: Optional[str] = None
 
     model_config = SettingsConfigDict(
@@ -198,6 +199,7 @@ class ConfigManager:
                 'timeout': self.app_config.request_timeout,
                 'retry_count': self.app_config.retry_count,
                 'ask_concurrency_limit': max(1, self.app_config.ask_concurrency_limit),
+                'ask_queue_limit': self.app_config.ask_queue_limit,
                 'proxy': self.app_config.proxy,
                 'created_at': datetime.now()
             }

@@ -16,6 +16,9 @@ from pydantic import (
 )
 
 
+DEFAULT_ASK_QUEUE_LIMIT = 8
+
+
 class MessageType(str, Enum):
     """IMA 响应消息类型"""
     SYSTEM = "system"
@@ -146,6 +149,7 @@ _RECOVERY_BY_STATUS = {
     "partial": _RecoveryAdvice(False, "review_partial", "保留并核对已有回答和引用。"),
 }
 _RECOVERY_BY_CATEGORY = {
+    "busy": _RecoveryAdvice(True, "retry_later", "请等待队列腾出名额后重试。"),
     "authentication": _RecoveryAdvice(
         False, "reauthenticate_manually", "请操作者在 IMA 重新登录并检查本地认证配置。",
     ),
@@ -336,6 +340,7 @@ class IMAConfig(BaseModel):
     timeout: int = Field(30, description="请求超时时间（秒）")
     retry_count: int = Field(3, description="重试次数")
     ask_concurrency_limit: int = Field(1, description="问答并发上限")
+    ask_queue_limit: int = Field(DEFAULT_ASK_QUEUE_LIMIT, ge=0, description="问答等待队列容量")
     enable_raw_logging: bool = Field(False, description="Enable writing SSE metadata to disk")
     raw_log_dir: Optional[str] = Field(None, description="Directory for SSE metadata logs")
     raw_log_max_bytes: int = Field(1048576, description="Legacy setting for raw response bodies")

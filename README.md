@@ -247,7 +247,7 @@ IMA_MCP_URL=http://127.0.0.1:8082/mcp ima-query --check-server
 **特性:**
 - 自动使用服务端返回的会话 ID
 - 智能 token 刷新，确保认证有效
-- 内置并发限流（默认 `IMA_ASK_CONCURRENCY_LIMIT=1`）
+- 内置并发和排队限流（默认同时执行 1 条，最多等待 8 条）
 - 检测到 `Code=3` 且无文本时自动指数退避重试（最多 2 次）
 - 排队与问答处理共用同一超时预算
 - MCP `content` 保留原有 **`TextContent` 列表**，包含**回答文本**和格式化后的**参考资料**；`structuredContent` 明确标识完整性与错误（见下方契约）。
@@ -272,6 +272,7 @@ knowledge_base_id: "7305806844290061"
 ### 问答结果与流消费契约
 
 - 两个 MCP 问答工具都接受 `0 < timeout <= 300` 的数字。例如，调用 `ask` 时传入 `{"question": "什么是机器学习？", "timeout": 30}`，为这次请求指定 30 秒预算。超出范围会在 MCP 参数校验时被拒绝。直接调用 `ask_question_complete()` 也默认使用 300 秒并校验同一范围。
+- `ask` 和 `ask_with_kb` 共用等待队列。执行配额和等待名额都用完时，新请求立即返回 `{"ok": false, "status": "failed", "error_category": "busy", "error_stage": "queue", "truncated": false, "retryable": true, "recovery_action": "retry_later"}`，MCP 同时设置 `isError=true`。该请求不会进入队列或调用 IMA。
 - 总预算从等待问答并发配额前开始，排队、认证刷新、会话初始化、流读取和重试退避都使用同一截止时间。预算耗尽会终止当前等待，且不会再发起重试。排队超时返回 `failed` 和 `error_category=timeout`。本地 `ima-query` / `query_ima.py` 的 FastMCP 客户端等待上限为 180 秒，可能先于默认的服务端预算结束。
 - 当取消传到 `ask_question_complete()` 的本地任务时，排队、流读取和 `Code=3` 退避会停止，取消以 `CancelledError` 传回调用方，不触发重试。若已打开 HTTP 响应或取得并发配额，退出时会关闭响应、归还配额，供后续问答使用。配额交接时仍会传递取消。网络断开是否触发 MCP 服务端任务取消取决于传输层和框架。
 - 直接调用 `IMAAPIClient.ask_question(question, session_id=...)` 复用会话时，如果正常读完的 SSE 或 JSON 问答响应没有回答文本，且返回已有的会话失效信号（`41`、`110031`、`token session expired`、`会话已过期`），客户端用现有 `init_session()` 按配置的默认知识库重建一次，用新会话重试同一问题一次。同一个客户端内重叠复用同一旧会话的请求共享重建结果，调用结束后释放这份内存状态。已经收到回答文本、认证失败、传输失败及其他错误均不触发重建。省略 `session_id` 的调用和 `ask_question_complete()` 沿用各自的新会话流程。
@@ -283,7 +284,7 @@ knowledge_base_id: "7305806844290061"
 - 超时、载荷错误、网络断开、坏帧等发生后，已有文本返回 `partial`，`truncated=true`，文本明确附加“截断”提示并保留错误类别；没有可用文本则为 `failed`。部分回答不自动重发或拼接另一请求的回答。
 - SSE 解析异常按单条 HTTP 响应生成 `diagnostics`，写入服务日志。由该异常结束的问答也在 `AnswerResult` 和 MCP `structuredContent` 中提供摘要。`frames_total` 是已尝试解析的数据帧数，包含有效但不产生文本的帧，排除空行、注释、控制字段、空 `data:` 和 `[DONE]`。`frames_invalid` 是其中解析失败的帧数。`last_event` 是最近一次解析异常的固定分类，取值为 `invalid_json`、`invalid_frame` 或 `invalid_utf8`。UTF-8 解码失败的位置无法可靠划分为数据帧，因此只更新异常分类。摘要只包含这三个字段，无问题、回答、原始帧、Cookie、认证头或异常原文。检测到解析异常时，诊断摘要写入服务日志。正常回答仍返回 `complete`，MCP 省略 `diagnostics`。
 - 刷新 Token 的网络异常继续抛给 Tenacity 重试，不转换为认证失败；明确认证失败不按网络错误重试。在预算内，未收到文本的瞬态问答故障继续重试，`Code=3` 重试耗尽返回失败。
-- MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error_stage`、`error`、`references`、`reference_count`、`reference_status`；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
+- MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error_stage`、`error`、`references`、`reference_count`、`reference_status`；部分或失败结果同时设置协议 `isError=true`。类别包括 `busy`、`timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
 - `query_ima.py` / `ima-query` 从结构化状态及 MCP 错误标志判断 `ok`，不再猜测 `[ERROR]` 文本前缀；缺少结果契约时不报成功。JSON 输出保留 `question`、`answer`、`status`、`truncated`、`error_category` 等旧字段，新增 `references`（旧服务未提供时为 `[]`）；部分/失败时 `ok=false`，退出码为 2；调用异常退出码为 1。更新消费方时需配套更新 MCP 服务端，旧服务的无结构化结果不视为完整成功。
 
 #### 可选的引用优先精简输出
@@ -331,7 +332,7 @@ JSON 顶层包含 `ok`、`question` 和按查询顺序排列的 `results`。每�
 
 | `error_stage` | 失败位置 |
 | --- | --- |
-| `queue` | 等待问答并发配额 |
+| `queue` | 等待问答并发配额，或队列满时拒绝请求 |
 | `auth_refresh` | 检查或刷新 Token，包括认证恢复时发起的刷新 |
 | `init` | 创建 IMA 会话，包括解码会话初始化响应 |
 | `stream` | 发起问答请求、读取响应载荷，或收到 IMA 问答错误码 |
@@ -351,6 +352,7 @@ JSON 顶层包含 `ok`、`question` 和按查询顺序排列的 `results`。每�
 | `complete` | `false` | `null` | 无 |
 | `partial`（任意类别） | `false` | `review_partial` | 保留并核对已有回答和引用 |
 | `failed` / `authentication` | `false` | `reauthenticate_manually` | 由操作者重新登录 IMA 并检查本地认证配置 |
+| `failed` / `busy` | `true` | `retry_later` | 等待队列腾出名额后重试 |
 | `failed` / `timeout` | `true` | `retry_once_after_backoff` | 退避后最多再试一次，原预算偏短时可调高至 300 秒 |
 | `failed` / `payload` | `true` | `retry_once_after_backoff` | 退避后最多再试一次，仍收到不完整载荷则检查连接和服务状态 |
 | `failed` / `network` | `true` | `retry_once_after_backoff` | 检查网络连通性，恢复后退避并最多再试一次 |
@@ -404,6 +406,7 @@ git diff --check
 | `IMA_REQUEST_TIMEOUT` | IMA API 请求超时时间（秒） | `30` |
 | `IMA_RETRY_COUNT` | 网络/超时类异常重试次数 | `3` |
 | `IMA_ASK_CONCURRENCY_LIMIT` | 问答并发上限（建议 1-2） | `1` |
+| `IMA_ASK_QUEUE_LIMIT` | 每个 IMA API 客户端允许等待的问答数，执行中的问答另计。接受非负整数，`0` 表示有执行配额才接收，非法值会在加载配置时报错 | `8` |
 | `IMA_ROBOT_TYPE` | 机器人类型 | `5` |
 | `IMA_SCENE_TYPE` | 场景类型 | `1` |
 | `IMA_MODEL_TYPE` | 模型类型 | `4` |

@@ -129,7 +129,10 @@ class IMAAPIClient:
         self.raw_log_dir: Optional[Path] = None
         self._token_lock = asyncio.Lock()  # 保护 token 刷新过程
         self._last_auth_error: Optional[str] = None
-        self._ask_semaphore = asyncio.Semaphore(max(1, getattr(self.config, "ask_concurrency_limit", 1)))
+        ask_concurrency = max(1, self.config.ask_concurrency_limit)
+        self._ask_semaphore = asyncio.Semaphore(ask_concurrency)
+        self._ask_admission_limit = ask_concurrency + self.config.ask_queue_limit
+        self._admitted_asks = 0
         self._active_session_reuses: Dict[str, _SessionReuse] = {}
 
         if getattr(self.config, "enable_raw_logging", False):
@@ -1210,6 +1213,11 @@ class IMAAPIClient:
         timeout = MAX_ASK_TIMEOUT if timeout is None else timeout
         if isinstance(timeout, bool) or not 0 < timeout <= MAX_ASK_TIMEOUT:
             raise ValueError(f"timeout 必须大于 0 且不超过 {MAX_ASK_TIMEOUT} 秒")
+        if self._admitted_asks >= self._ask_admission_limit:
+            return AnswerResult(
+                status="failed", error_category="busy", error_stage="queue",
+                error="问答队列已满，请稍后重试。",
+            )
         started_at = time.monotonic()
         deadline = started_at + timeout
         stage = _QueryStage()
@@ -1329,6 +1337,8 @@ class IMAAPIClient:
                 raise ValueError("未收到有效回答文本")
             return AnswerResult(status="complete", messages=messages)
 
+        # 在首次 await 前登记，覆盖尚未运行的 acquire 任务和已取得配额的请求。
+        self._admitted_asks += 1
         try:
             async with request_slot():
                 async def request_with_retry() -> AnswerResult:
@@ -1372,6 +1382,8 @@ class IMAAPIClient:
         except Exception as exc:
             logger.error("问答失败", error_type=type(exc).__name__, error_stage=stage.value)
             return finalize(self._interrupted_result(last_messages, exc, stage.value))
+        finally:
+            self._admitted_asks -= 1
 
     def _extract_text_content(self, messages: List[IMAMessage]) -> str:
         """从消息列表中提取文本内容 - 仅提取文本类型的消息"""

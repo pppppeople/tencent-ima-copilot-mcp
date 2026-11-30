@@ -383,6 +383,121 @@ async def test_mcp_shorter_timeout_expires_in_queue(server, monkeypatch, tool, p
     init.assert_not_awaited()
 
 
+@pytest.mark.parametrize("released_by", ["completion", "failure", "cancellation"])
+async def test_mcp_ask_queue_rejects_overflow_and_reuses_capacity(
+    offline_server, monkeypatch, released_by,
+):
+    config = offline_server.ima_client.config.model_copy(update={
+        "ask_queue_limit": 1, "retry_count": 0,
+    })
+    ima = IMAAPIClient(config)
+    monkeypatch.setattr(offline_server, "ima_client", ima)
+    init = AsyncMock(return_value="test-session")
+    monkeypatch.setattr(ima, "init_session", init)
+    started = asyncio.Event()
+    queued = asyncio.Event()
+    release_active = asyncio.Event()
+    release_waiting = asyncio.Event()
+    acquire = ima._ask_semaphore.acquire
+
+    async def observe_acquire():
+        if ima._ask_semaphore.locked():
+            queued.set()
+        await acquire()
+
+    acquire_spy = AsyncMock(side_effect=observe_acquire)
+    monkeypatch.setattr(ima._ask_semaphore, "acquire", acquire_spy)
+
+    async def stream(question, **kwargs):
+        if question == "active":
+            started.set()
+            await release_active.wait()
+            if released_by == "failure":
+                raise ValueError("synthetic stream failure")
+        elif question == "waiting":
+            await release_waiting.wait()
+        yield TextMessage(type=MessageType.TEXT, content=question, text=question)
+
+    monkeypatch.setattr(ima, "_ask_question_once", stream)
+    active = asyncio.create_task(ima.ask_question_complete("active"))
+    requests = [active]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        waiting = asyncio.create_task(ima.ask_question_complete("waiting"))
+        requests.append(waiting)
+        await asyncio.wait_for(queued.wait(), timeout=1)
+
+        expected = {
+            "ok": False, "status": "failed", "error_category": "busy", "error_stage": "queue",
+            "truncated": False, "retryable": True, "recovery_action": "retry_later",
+        }
+        async with Client(offline_server.mcp, timeout=2) as client:
+            for tool, params in (
+                ("ask", {"question": "overflow"}),
+                ("ask_with_kb", {"question": "overflow", "knowledge_base_id": "test-kb"}),
+            ):
+                result = await client.call_tool(tool, params, raise_on_error=False)
+                assert result.is_error
+                assert {key: result.structured_content[key] for key in expected} == expected
+        assert acquire_spy.await_count == 2
+        init.assert_awaited_once()
+
+        if released_by == "cancellation":
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiting, timeout=1)
+        else:
+            release_active.set()
+            result = await asyncio.wait_for(active, timeout=1)
+            assert result.status == ("failed" if released_by == "failure" else "complete")
+
+        queued.clear()
+        replacement = asyncio.create_task(ima.ask_question_complete("replacement"))
+        requests.append(replacement)
+        await asyncio.wait_for(queued.wait(), timeout=1)
+        release_active.set()
+        release_waiting.set()
+        assert (await asyncio.wait_for(replacement, timeout=1)).status == "complete"
+        if released_by != "cancellation":
+            assert (await asyncio.wait_for(waiting, timeout=1)).status == "complete"
+        else:
+            assert (await asyncio.wait_for(active, timeout=1)).status == "complete"
+    finally:
+        for request in requests:
+            if not request.done():
+                request.cancel()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
+async def test_zero_ask_queue_limit_still_allows_configured_concurrency(offline_server, monkeypatch):
+    config = offline_server.ima_client.config.model_copy(update={
+        "ask_concurrency_limit": 2, "ask_queue_limit": 0,
+    })
+    ima = IMAAPIClient(config)
+    monkeypatch.setattr(ima, "init_session", AsyncMock(return_value="test-session"))
+    started = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def stream(question, **kwargs):
+        started.put_nowait(question)
+        await release.wait()
+        yield TextMessage(type=MessageType.TEXT, content=question, text=question)
+
+    monkeypatch.setattr(ima, "_ask_question_once", stream)
+    first = asyncio.create_task(ima.ask_question_complete("first"))
+    second = asyncio.create_task(ima.ask_question_complete("second"))
+    try:
+        running = {await asyncio.wait_for(started.get(), timeout=1) for _ in range(2)}
+        assert running == {"first", "second"}
+        overflow = await asyncio.wait_for(ima.ask_question_complete("overflow"), timeout=1)
+        assert overflow.error_category == "busy"
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
+
+    assert [result.status for result in results] == ["complete", "complete"]
+
+
 @pytest.mark.parametrize("tool, params", [
     ("ask", {"question": "test"}),
     ("ask_with_kb", {"question": "test", "knowledge_base_id": "test-kb"}),
