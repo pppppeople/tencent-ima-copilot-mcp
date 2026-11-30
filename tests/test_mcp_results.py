@@ -183,9 +183,9 @@ async def test_mcp_rejects_unknown_output_mode(offline_server):
     offline_server.ensure_client_ready.assert_not_awaited()
 
 
-@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("mode", [None, "--references-first", "--answer-only"])
 @pytest.mark.parametrize("selected_kb", ["test-kb", "handbook"])
-def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, compact, selected_kb):
+def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, mode, selected_kb):
     env_file = tmp_path / "cli.env"
     env_file.write_text("IMA_KNOWLEDGE_BASE_IDS=test-kb\n")
     monkeypatch.setenv("IMA_ENV_FILE", str(env_file))
@@ -195,14 +195,20 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, compact,
     ask = AsyncMock(return_value=parsed)
     monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
     args = ["ima-query", "test", "--kb", selected_kb]
-    if compact:
-        args.append("--references-first")
+    if mode is not None:
+        args.append(mode)
     monkeypatch.setattr(sys, "argv", args)
 
     with pytest.raises(SystemExit) as exited:
         query_ima.main()
     assert exited.value.code == 0
     ask.assert_awaited_once_with("test", timeout=300, knowledge_base_id="test-kb")
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if mode == "--answer-only":
+        assert captured.out == "第一行\n\n第二行。\n"
+        return
 
     expected = {
         "ok": True, "question": "test", "answer": "第一行\n\n第二行。",
@@ -212,11 +218,63 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, compact,
         "references": [{"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1}],
         "metrics": None,
     }
-    if compact:
+    if mode == "--references-first":
         expected.update(output_limited=False, reference_count=1, reference_status="present")
     else:
         expected["answer"] += "\n\n### 📚 参考资料\n\n1. **合成资料**\n   > 合成简介"
-    assert capsys.readouterr().out == json.dumps(expected, ensure_ascii=False) + "\n"
+    assert captured.out == json.dumps(expected, ensure_ascii=False) + "\n"
+
+
+@pytest.mark.parametrize(
+    "status, truncated, diagnostic",
+    [
+        pytest.param("failed", False, "合成失败", id="failed"),
+        pytest.param("partial", False, "警告", id="partial-status"),
+        pytest.param("complete", True, "警告", id="truncated-flag"),
+    ],
+)
+def test_cli_answer_only_suppresses_incomplete_body(
+    offline_server, monkeypatch, capsys, status, truncated, diagnostic,
+):
+    parsed = answer(status, "network" if status != "complete" else None)
+    parsed.truncated = truncated
+    ask = AsyncMock(return_value=parsed)
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
+    monkeypatch.setattr(sys, "argv", ["ima-query", "测试问题", "--answer-only"])
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 2
+    ask.assert_awaited_once()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert diagnostic in captured.err
+    assert "第一行" not in captured.err
+
+
+@pytest.mark.parametrize("mode", [[], ["--answer-only"]], ids=["json", "text"])
+def test_cli_transport_exception_preserves_exit_code(offline_server, monkeypatch, capsys, mode):
+    def fail_transport(url):
+        raise ConnectionError("模拟连接失败")
+
+    monkeypatch.setattr(query_ima, "mcp_transport", fail_transport)
+    monkeypatch.setattr(sys, "argv", ["ima-query", "测试问题", *mode])
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 1
+    captured = capsys.readouterr()
+    if mode:
+        assert captured.out == ""
+        assert "模拟连接失败" in captured.err
+    else:
+        assert captured.err == ""
+        assert json.loads(captured.out) == {
+            "ok": False, "question": "测试问题", "answer": "",
+            "error_stage": None, "error": "模拟连接失败",
+        }
 
 
 @pytest.mark.parametrize(

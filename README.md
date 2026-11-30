@@ -313,6 +313,25 @@ knowledge_base_id: "7305806844290061"
 - `references_first` 保留与 `full` 完全相同的结构化 `references`（数量、字段和顺序均一致）。MCP 的 `content` 只返回预览文本块，CLI 的 `answer` 也只包含该预览。预览最多 **500 个 Unicode 字符**（`ANSWER_PREVIEW_MAX_CHARS`，含省略号及适用时的原有「截断」提示）。失败时文本块显示错误提示，同样受此上限约束，结构化 `error` 保留完整内容。
 - `output_limited` 仅在精简模式的问答结果中提供。仅当输出文本因长度上限被缩短时为 `true`。`truncated` 继续表示上游回答未完整接收，两者可同时为 `true`。展示长度限制不影响 `status`、协议 `isError` 或 CLI 退出码。精简模式保留问答状态、错误和恢复建议，CLI 也透传服务端提供的引用计数、引用状态和解析诊断。
 
+#### CLI 纯正文输出
+
+```bash
+ima-query "总结知识库内容" --kb kb-example --answer-only
+# 也可使用 python query_ima.py "总结知识库内容" --answer-only
+```
+
+`--answer-only` 适用于单次问答，可搭配 `--kb` 和 `--timeout`。此模式与 `--references-first`、`--compare-kbs`、`--save-md` 及配置检查、服务检查、知识库列表选项互斥。默认问答继续输出原有 JSON。
+
+| 结果 | stdout | stderr | 退出码 |
+| --- | --- | --- | --- |
+| 完整成功 | 回答正文和末尾换行 | 空 | `0` |
+| 部分回答或标记为截断 | 空 | 回答不完整的警告 | `2` |
+| 问答失败（含知识库参数校验失败） | 空 | 错误说明 | `2` |
+| 调用异常 | 空 | 异常说明 | `1` |
+| 命令行参数无效 | 空 | 用法和参数错误 | `2` |
+
+正文输出省略 JSON 信封、状态字段、单独的参考资料块和结构化 `references`。回答正文内原有的引用标记随正文保留。
+
 #### CLI 多知识库对照查询
 
 ```bash

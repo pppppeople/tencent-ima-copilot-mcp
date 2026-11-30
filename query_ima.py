@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Query local IMA MCP and print a compact JSON result.
+Query local IMA MCP and print JSON or the complete answer body.
 """
 
 from __future__ import annotations
@@ -186,9 +186,13 @@ async def check_server(url: str) -> dict[str, Any]:
     return result
 
 
-def content_to_text(result: Any) -> str:
+def content_to_text(result: Any, *, answer_only: bool = False) -> str:
+    content = getattr(result, "content", []) or []
+    if answer_only:
+        # The full MCP response puts the answer before the separate reference block.
+        content = content[:1]
     parts: list[str] = []
-    for item in getattr(result, "content", []) or []:
+    for item in content:
         text = getattr(item, "text", None)
         if text:
             parts.append(text)
@@ -237,6 +241,7 @@ async def query(
     *,
     output_mode: Literal["full", "references_first"] = "full",
     timeout: float | None = None,
+    answer_only: bool = False,
 ) -> dict[str, Any]:
     tool = "ask"
     params: dict[str, Any] = {"question": question}
@@ -252,7 +257,7 @@ async def query(
     return _query_payload(
         question,
         output_mode=output_mode,
-        answer=content_to_text(result),
+        answer=content_to_text(result, answer_only=answer_only),
         structured=getattr(result, "structured_content", None),
         is_error=bool(getattr(result, "is_error", False)),
     )
@@ -383,6 +388,11 @@ def main() -> None:
     parser.add_argument("--save-md", type=Path, metavar="PATH", help="Save the answer as Markdown")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument(
+        "--answer-only",
+        action="store_true",
+        help="Print only the complete answer body to stdout",
+    )
+    checks.add_argument(
         "--references-first",
         action="store_true",
         help="Return full references and a short answer preview",
@@ -403,6 +413,9 @@ def main() -> None:
         help="List locally configured knowledge bases without HTTP requests",
     )
     args = parser.parse_args()
+
+    if args.answer_only and (args.compare_kbs is not None or args.save_md is not None):
+        parser.error("--answer-only 不能和 --compare-kbs 或 --save-md 一起使用")
 
     if args.list_kbs or args.check_config or args.check_server:
         if args.compare_kbs is not None or args.timeout is not None:
@@ -468,8 +481,21 @@ def main() -> None:
                 )
             else:
                 payload = asyncio.run(
-                    query(args.question, kb_id, output_mode=output_mode, timeout=args.timeout)
+                    query(
+                        args.question, kb_id, output_mode=output_mode, timeout=args.timeout,
+                        answer_only=args.answer_only,
+                    )
                 )
+        if args.answer_only:
+            if payload["status"] == "partial" or payload["truncated"]:
+                detail = payload.get("error") or "回答未完整接收"
+                print(f"警告：回答不完整，未输出正文。{detail}", file=sys.stderr)
+                sys.exit(2)
+            if not payload["ok"]:
+                print(f"问答失败：{payload['error']}", file=sys.stderr)
+                sys.exit(2)
+            print(payload["answer"])
+            sys.exit(0)
         print(json.dumps(payload, ensure_ascii=False))
         if args.save_md is not None:
             try:
@@ -479,6 +505,10 @@ def main() -> None:
                 sys.exit(1)
         sys.exit(0 if payload["ok"] else 2)
     except Exception as exc:
+        if args.answer_only:
+            detail = str(exc) or type(exc).__name__
+            print(f"问答调用异常：{detail}", file=sys.stderr)
+            sys.exit(1)
         print(
             json.dumps(
                 {
