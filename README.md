@@ -331,6 +331,19 @@ JSON 顶层包含 `ok`、`question` 和按查询顺序排列的 `results`。每�
 `ok=true`、退出码为 `0`；有任一部分回答或失败时 `ok=false`、退出码为 `2`。
 `tests/test_qa_replay.py` 使用假凭证、HTTP 回放和模拟时钟验证对照输出、单库失败隔离与超时预算。
 
+#### CLI 本地 Markdown 导出
+
+```bash
+python query_ima.py "总结处理流程" --save-md ./处理流程.md
+# 安装后也可用 ima-query "总结处理流程" --save-md ./处理流程.md
+```
+
+仅在显式传入 `--save-md PATH` 时保存。目标父目录须已存在，文件以 UTF-8 写入同目录临时文件，再原子替换目标路径。CLI 仍在标准输出返回查询 JSON。
+
+Markdown 包含问题、状态、CLI 收到的回答及结构化引用来源（如有）。使用 `--references-first` 时，导出沿用 CLI 收到的文本，长度受限时注明仅含预览。使用 `--compare-kbs` 时按查询顺序分库呈现，有正文的结果与各库状态保存在同一文件。
+
+部分回答在文件开头标记「截断」及错误类别，仍沿用退出码 `2`。失败时无正文可保存，单次问答或整组对照均无可保存正文时跳过写入，已有文件保持原样，并沿用查询退出码。导出写入失败时在标准错误报告，退出码为 `1`。
+
 #### 查询阶段耗时与重试次数
 
 进入 `ask_question_complete()` 的查询返回 `complete`、`partial` 或 `failed` 时，`AnswerResult`、两个 MCP 问答工具的 `structuredContent` 和 CLI 问答 JSON 都提供 `metrics`。三个耗时从等待问答配额前开始，用 `time.monotonic()` 测量并取整到毫秒。

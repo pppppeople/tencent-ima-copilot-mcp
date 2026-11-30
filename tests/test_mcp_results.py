@@ -5,6 +5,7 @@ import importlib
 import json
 import socket
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -216,6 +217,119 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, compact,
     else:
         expected["answer"] += "\n\n### 📚 参考资料\n\n1. **合成资料**\n   > 合成简介"
     assert capsys.readouterr().out == json.dumps(expected, ensure_ascii=False) + "\n"
+
+
+@pytest.mark.parametrize(
+    "status, category, save, exit_code",
+    [
+        pytest.param("complete", None, True, 0, id="complete"),
+        pytest.param("partial", "timeout", True, 2, id="partial"),
+        pytest.param("failed", "response", True, 2, id="failed"),
+        pytest.param("complete", None, False, 0, id="no-save-option"),
+    ],
+)
+def test_cli_markdown_export(
+    offline_server, monkeypatch, capsys, tmp_path, status, category, save, exit_code
+):
+    monkeypatch.chdir(tmp_path)
+    parsed = answer(status, category, with_text=status != "failed")
+    ask = AsyncMock(return_value=parsed)
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
+    output = tmp_path / "回答.md"
+    args = ["ima-query", "测试问题"]
+    if save:
+        args.extend(["--save-md", output.name])
+    monkeypatch.setattr(sys, "argv", args)
+    before = set(tmp_path.iterdir())
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == exit_code
+    ask.assert_awaited_once()
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["status"] == status
+    assert captured.err == ""
+    if status == "failed":
+        assert payload["answer"] == "合成失败"
+    if not save or status == "failed":
+        assert set(tmp_path.iterdir()) == before
+        return
+
+    assert set(tmp_path.iterdir()) == before | {output}
+    markdown = output.read_text(encoding="utf-8")
+    assert "# 问题\n\n测试问题" in markdown
+    assert f"- 状态：`{status}`" in markdown
+    assert "## 回答\n\n第一行\n\n第二行。" in markdown
+    assert "## 引用来源\n\n- 合成资料 · test-ref" in markdown
+    if status == "partial":
+        assert markdown.startswith("> **截断**：回答未完整接收，错误类别：`timeout`\n")
+    else:
+        assert markdown.startswith("# 问题\n")
+
+
+def test_cli_markdown_replace_failure_leaves_existing_file_intact(
+    offline_server, monkeypatch, capsys, tmp_path
+):
+    ask = AsyncMock(return_value=answer())
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
+    output = tmp_path / "回答.md"
+    output.write_text("已有内容", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["ima-query", "测试问题", "--save-md", str(output)])
+    before = set(tmp_path.iterdir())
+
+    def fail_replace(source, target):
+        assert source.parent == output.parent
+        assert target == output
+        assert "第一行" in source.read_text(encoding="utf-8")
+        raise PermissionError("模拟目标路径无法替换")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 1
+    ask.assert_awaited_once()
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["status"] == "complete"
+    assert "Markdown 导出失败" in captured.err
+    assert "模拟目标路径无法替换" in captured.err
+    assert output.read_text(encoding="utf-8") == "已有内容"
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_cli_markdown_compares_available_previews(
+    offline_server, monkeypatch, capsys, tmp_path
+):
+    body = "答" * (offline_server.ANSWER_PREVIEW_MAX_CHARS + 1)
+    complete = answer(with_text=False)
+    complete.messages.append(TextMessage(type=MessageType.TEXT, content=body, text=body))
+    failed = answer("failed", "response", with_text=False)
+    ask = AsyncMock(side_effect=[complete, failed])
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
+    monkeypatch.setattr(offline_server, "_validate_knowledge_base_id", lambda _: (True, ""))
+    output = tmp_path / "对照.md"
+    monkeypatch.setattr(sys, "argv", [
+        "ima-query", "测试问题", "--references-first", "--save-md", str(output),
+        "--compare-kbs", "first-kb", "second-kb",
+    ])
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 2
+    assert ask.await_count == 2
+    payload = json.loads(capsys.readouterr().out)
+    markdown = output.read_text(encoding="utf-8")
+    first, second = markdown.split("## 知识库 second-kb")
+    assert "## 知识库 first-kb" in first
+    assert "- 仅含回答预览" in first
+    assert payload["results"][0]["answer"] in first
+    assert body not in first
+    assert "- 状态：`failed`" in second
+    assert "- 错误信息：合成失败" in second
+    assert "### 回答" not in second
 
 
 @pytest.mark.parametrize(

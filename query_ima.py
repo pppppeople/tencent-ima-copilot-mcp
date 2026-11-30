@@ -13,6 +13,7 @@ import sys
 from functools import partial
 from io import StringIO
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -304,6 +305,69 @@ def _parse_timeout(value: str) -> float:
     raise argparse.ArgumentTypeError(f"timeout 必须大于 0 且不超过 {MAX_ASK_TIMEOUT} 秒")
 
 
+def _save_markdown(path: Path, payload: dict[str, Any]) -> None:
+    results = payload.get("results", [payload])
+    # Failed MCP responses can contain error text in the answer field.
+    if not any(
+        result["status"] in ("complete", "partial") and result["answer"].strip()
+        for result in results
+    ):
+        return
+
+    lines = []
+    for result in results:
+        if result["status"] == "partial" or result["truncated"]:
+            kb = result.get("knowledge_base_id")
+            label = f"（{kb}）" if kb is not None else ""
+            category = result["error_category"] or "unknown"
+            lines.append(f"> **截断**{label}：回答未完整接收，错误类别：`{category}`")
+
+    lines.extend(["", "# 问题", "", payload["question"]])
+    for result in results:
+        heading = "##"
+        if "knowledge_base_id" in result:
+            lines.extend(["", f"## 知识库 {result['knowledge_base_id']}"])
+            heading = "###"
+
+        lines.extend(["", f"{heading} 状态", "", f"- 状态：`{result['status']}`"])
+        truncated = result["status"] == "partial" or result["truncated"]
+        lines.append(f"- 截断：{'是' if truncated else '否'}")
+        if result.get("output_limited"):
+            lines.append("- 仅含回答预览")
+        for field, label in (
+            ("error_category", "错误类别"),
+            ("error_stage", "错误阶段"),
+            ("error", "错误信息"),
+        ):
+            if result.get(field):
+                lines.append(f"- {label}：{result[field]}")
+
+        if result["status"] in ("complete", "partial") and result["answer"].strip():
+            lines.extend(["", f"{heading} 回答", "", result["answer"]])
+        if result["references"]:
+            lines.extend(["", f"{heading} 引用来源", ""])
+            for reference in result["references"]:
+                source = " · ".join(
+                    reference[field]
+                    for field in ("title", "url", "source_id")
+                    if reference.get(field)
+                )
+                lines.append(f"- {source}")
+
+    markdown = "\n".join(lines).lstrip("\n") + "\n"
+    # Keep the temporary file beside the destination for an atomic replace.
+    temporary = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=".ima-", delete=False
+    )
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write(markdown)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Query IMA MCP")
     parser.add_argument("question", nargs="?", help="Question to ask IMA")
@@ -316,6 +380,7 @@ def main() -> None:
         help="Compare knowledge bases in the specified order (put question first)",
     )
     parser.add_argument("--timeout", type=_parse_timeout, help="Per-answer budget in seconds")
+    parser.add_argument("--save-md", type=Path, metavar="PATH", help="Save the answer as Markdown")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument(
         "--references-first",
@@ -342,6 +407,8 @@ def main() -> None:
     if args.list_kbs or args.check_config or args.check_server:
         if args.compare_kbs is not None or args.timeout is not None:
             parser.error("--compare-kbs 和 --timeout 仅用于问答")
+        if args.save_md is not None:
+            parser.error("--save-md 仅用于问答")
 
     if args.list_kbs:
         if args.question is not None or args.kb is not None:
@@ -404,6 +471,12 @@ def main() -> None:
                     query(args.question, kb_id, output_mode=output_mode, timeout=args.timeout)
                 )
         print(json.dumps(payload, ensure_ascii=False))
+        if args.save_md is not None:
+            try:
+                _save_markdown(args.save_md, payload)
+            except (OSError, ValueError) as exc:
+                print(f"Markdown 导出失败：{exc}", file=sys.stderr)
+                sys.exit(1)
         sys.exit(0 if payload["ok"] else 2)
     except Exception as exc:
         print(
