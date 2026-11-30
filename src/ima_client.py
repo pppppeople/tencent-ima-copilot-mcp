@@ -9,9 +9,9 @@ import random
 import re
 import secrets
 import time
-import traceback
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -22,17 +22,18 @@ import aiohttp
 from loguru import logger
 from tenacity import (
     AsyncRetrying,
+    RetryCallState,
     retry,
     stop_after_attempt,
     wait_exponential,
     retry_if_exception,
     retry_if_exception_type,
-    before_sleep_log,
 )
 
 from .models import (
     IMAConfig,
     AnswerResult,
+    ErrorStage,
     QueryMetrics,
     SSEParseDiagnostics,
     normalize_references,
@@ -75,6 +76,38 @@ class _SessionReuse:
     rebuild: Optional[asyncio.Task[str]] = None
 
 
+@dataclass
+class _QueryStage:
+    value: ErrorStage = "queue"
+
+
+# Deadline tasks share their own query's stage holder with the caller.
+_query_stage: ContextVar[Optional[_QueryStage]] = ContextVar("_query_stage", default=None)
+
+
+def _enter_stage(stage: ErrorStage) -> None:
+    current = _query_stage.get()
+    if current is not None:
+        current.value = stage
+
+
+def _before_retry_sleep(retry_state: RetryCallState) -> None:
+    outcome = retry_state.outcome
+    error = outcome.exception() if outcome is not None else None
+    logger.warning("等待重试", attempt=retry_state.attempt_number, error_type=type(error).__name__)
+
+
+async def _sleep_before_retry(delay: float) -> None:
+    current = _query_stage.get()
+    if current is None:
+        await asyncio.sleep(delay)
+        return
+    previous = current.value
+    current.value = "retry"
+    await asyncio.sleep(delay)
+    current.value = previous
+
+
 class StreamParseError(ValueError):
     """响应包含无法解析的数据帧。"""
 
@@ -105,12 +138,12 @@ class IMAAPIClient:
             try:
                 raw_dir.mkdir(parents=True, exist_ok=True)
                 self.raw_log_dir = raw_dir
-                logger.info(f"Raw SSE logs will be written to: {raw_dir}")
+                logger.info(f"SSE metadata will be written to: {raw_dir}")
             except Exception as exc:
                 logger.error(f"Failed to prepare raw SSE log directory: {exc}")
 
-    def _should_persist_raw(self, stream_error: Optional[str]) -> bool:
-        """判断当前是否需要保存原始SSE响应"""
+    def _should_persist_sse_metadata(self, stream_error: Optional[str]) -> bool:
+        """判断是否需要保存 SSE 传输统计。"""
         if not self.raw_log_dir or not getattr(self.config, "enable_raw_logging", False):
             return False
 
@@ -119,20 +152,19 @@ class IMAAPIClient:
 
         return getattr(self.config, "raw_log_on_success", False)
 
-    def _persist_raw_response(
+    def _persist_sse_metadata(
         self,
         trace_id: str,
         attempt_index: int,
-        question: Optional[str],
-        full_response: str,
+        response_bytes: int,
         message_count: int,
         parsed_message_count: int,
         failed_parse_count: int,
         elapsed_time: float,
         stream_error: Optional[str],
     ) -> Optional[Path]:
-        """将原始SSE响应落盘，便于排查问题"""
-        if not self._should_persist_raw(stream_error):
+        """仅保存 SSE 传输统计。"""
+        if not self._should_persist_sse_metadata(stream_error):
             return None
 
         assert self.raw_log_dir is not None  # for type checkers
@@ -142,48 +174,27 @@ class IMAAPIClient:
         filename = f"sse_{timestamp}_{trace_id}_{suffix}.log"
         target_path = self.raw_log_dir / filename
 
-        max_bytes = getattr(self.config, "raw_log_max_bytes", 0) or 0
-        encoded = full_response.encode("utf-8", errors="replace")
-        response_bytes = len(encoded)
-        truncated = False
-
-        if max_bytes > 0 and response_bytes > max_bytes:
-            encoded = encoded[:max_bytes]
-            truncated = True
-
-        preview_question = None
-        if question:
-            preview_question = question.strip()
-            if len(preview_question) > 200:
-                preview_question = preview_question[:200] + "..."
-
         metadata = {
             "timestamp": datetime.now().isoformat(),
             "trace_id": trace_id,
             "attempt": attempt_index + 1,
-            "question": preview_question,
             "message_count": message_count,
             "parsed_message_count": parsed_message_count,
             "failed_parse_count": failed_parse_count,
             "elapsed_seconds": round(elapsed_time, 3),
             "response_bytes": response_bytes,
-            "truncated": truncated,
             "stream_error": stream_error,
         }
 
         try:
-            header = json.dumps(metadata, ensure_ascii=False, indent=2)
-            body = encoded.decode("utf-8", errors="replace")
-
             with target_path.open("w", encoding="utf-8") as fp:
-                fp.write(header)
-                fp.write("\n\n")
-                fp.write(body)
+                json.dump(metadata, fp, ensure_ascii=False, indent=2)
+                fp.write("\n")
 
-            logger.info(f"Raw SSE response saved to {target_path} (trace_id={trace_id})")
+            logger.info("SSE 传输统计已保存", trace_id=trace_id)
             return target_path
         except Exception as exc:
-            logger.error(f"Failed to persist raw SSE response: {exc}")
+            logger.error("SSE 传输统计保存失败", error_type=type(exc).__name__)
             return None
 
     def _is_token_expired(self) -> bool:
@@ -209,7 +220,7 @@ class IMAAPIClient:
                 if match:
                     return match.group(1)
         except Exception as e:
-            logger.warning(f"解析user_id失败: {e}")
+            logger.warning("解析 user_id 失败", error_type=type(e).__name__)
         return None
 
     def _parse_refresh_token_from_cookies(self) -> Optional[str]:
@@ -241,18 +252,20 @@ class IMAAPIClient:
             
             logger.warning("未能从任何来源解析到 refresh_token")
         except Exception as e:
-            logger.error(f"解析 refresh_token 失败: {e}\n{traceback.format_exc()}")
+            logger.error("解析 refresh_token 失败", error_type=type(e).__name__)
         return None
 
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
         retry=retry_if_exception_type((aiohttp.ClientError, asyncio.TimeoutError)),
-        before_sleep=before_sleep_log(logger, "WARNING"),
+        before_sleep=_before_retry_sleep,
+        sleep=_sleep_before_retry,
         reraise=True
     )
     async def refresh_token(self) -> bool:
         """刷新访问令牌"""
+        _enter_stage("auth_refresh")
         async with self._token_lock:
             # 双重检查
             if not self._is_token_expired() and self.config.current_token:
@@ -311,12 +324,11 @@ class IMAAPIClient:
                             else:
                                 self._last_auth_error = refresh_response.msg
                                 logger.warning("=" * 60)
-                                logger.warning(f"Token刷新失败: {refresh_response.msg} (Code: {refresh_response.code})")
+                                logger.warning("Token 刷新失败", code=refresh_response.code)
                                 logger.warning("=" * 60)
                                 return False
                         except json.JSONDecodeError as je:
                             self._last_auth_error = f"刷新响应解析失败: {je}"
-                            logger.error(f"无法解析响应为 JSON: {je}")
                             logger.error("刷新响应不是有效 JSON", response_length=len(response_text))
                             return False
                     else:
@@ -331,7 +343,7 @@ class IMAAPIClient:
                 raise
             except Exception as e:
                 self._last_auth_error = f"Token刷新异常: {type(e).__name__}: {e}"
-                logger.error(f"Token刷新异常: {type(e).__name__}: {e}")
+                logger.error("Token 刷新异常", error_type=type(e).__name__)
                 return False
 
     async def ensure_valid_token(self) -> bool:
@@ -437,7 +449,8 @@ class IMAAPIClient:
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=5),
         retry=retry_if_exception_type((aiohttp.ClientError, OSError)),
-        before_sleep=before_sleep_log(logger, "WARNING"),
+        before_sleep=_before_retry_sleep,
+        sleep=_sleep_before_retry,
         reraise=True
     )
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -672,12 +685,11 @@ class IMAAPIClient:
         *,
         trace_id: str,
         attempt_index: int,
-        question: Optional[str],
         identify_session_expiry: bool = False,
     ) -> AsyncGenerator[IMAMessage, None]:
         """单次消费 SSE，在当前消费过程中统计解析异常。"""
         buffer = ""
-        full_response = ""
+        response_bytes = 0
         message_count = 0
         parsed_message_count = 0
         diagnostics = SSEParseDiagnostics()
@@ -706,30 +718,33 @@ class IMAAPIClient:
                 return None
 
         try:
+            _enter_stage("stream")
             async for chunk in response.content:
+                _enter_stage("parse")
                 message_count += 1
+                response_bytes += len(chunk)
                 chunk_str = decoder.decode(chunk, final=False)
                 buffer += chunk_str
-                if self.raw_log_dir is not None and diagnostics.last_event is None:
-                    full_response += chunk_str
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
+                    _enter_stage("parse")
                     message = parse_line(line)
                     if message:
                         parsed_message_count += 1
                         yield message
+                _enter_stage("stream")
 
             # EOF 也是合法的末行边界；异常退出时不解析未完成的数据帧。
+            _enter_stage("parse")
             remaining = decoder.decode(b"", final=True)
             buffer += remaining
-            if self.raw_log_dir is not None and diagnostics.last_event is None:
-                full_response += remaining
             if buffer.strip():
                 message = parse_line(buffer)
                 if message:
                     parsed_message_count += 1
                     yield message
             if diagnostics.frames_invalid:
+                _enter_stage("parse")
                 raise StreamParseError("SSE 含无法解析的数据帧", diagnostics)
         except UnicodeDecodeError:
             diagnostics.last_event = "invalid_utf8"
@@ -747,11 +762,10 @@ class IMAAPIClient:
                     "SSE 解析异常", trace_id=trace_id, diagnostics=diagnostics.model_dump()
                 )
             else:
-                self._persist_raw_response(
+                self._persist_sse_metadata(
                     trace_id=trace_id,
                     attempt_index=attempt_index,
-                    question=question,
-                    full_response=full_response,
+                    response_bytes=response_bytes,
                     message_count=message_count,
                     parsed_message_count=parsed_message_count,
                     failed_parse_count=diagnostics.frames_invalid,
@@ -765,7 +779,6 @@ class IMAAPIClient:
         response: aiohttp.ClientResponse,
         *,
         trace_id: str,
-        question: str,
         identify_session_expiry: bool = False,
     ) -> AsyncGenerator[IMAMessage, None]:
         """根据响应类型在入口选择 JSON 或 SSE，绝不回退重读。"""
@@ -775,11 +788,13 @@ class IMAAPIClient:
                 response,
                 trace_id=trace_id,
                 attempt_index=0,
-                question=question,
                 identify_session_expiry=identify_session_expiry,
             ):
                 yield message
         elif content_type == "application/json":
+            # 先读载荷，后续 json() 使用 aiohttp 缓存的响应体。
+            await response.read()
+            _enter_stage("parse")
             data = await response.json()
             if not isinstance(data, dict):
                 raise StreamParseError("JSON 响应必须为对象")
@@ -802,6 +817,7 @@ class IMAAPIClient:
             for message in messages:
                 yield message
         else:
+            _enter_stage("parse")
             raise StreamParseError(f"意外响应类型: {content_type}")
 
     def _extract_messages_from_response(self, response_data: Dict[str, Any]) -> List[IMAMessage]:
@@ -858,7 +874,7 @@ class IMAAPIClient:
                                                         media_info = MediaInfo(**media_data)
                                                         medias_list.append(media_info)
                                                     except Exception as e:
-                                                        logger.warning(f"Failed to parse media info: {e}")
+                                                        logger.warning("引用解析失败", error_type=type(e).__name__)
 
                                             if medias_list:
                                                 messages.append(KnowledgeBaseMessage(
@@ -868,13 +884,13 @@ class IMAAPIClient:
                                                     raw=context_refs
                                                 ))
                                     except json.JSONDecodeError:
-                                        logger.warning(f"Failed to decode context_refs: {context_refs[:100]}...")
+                                        logger.warning("引用载荷不是有效 JSON")
 
             logger.info(f"从响应中提取了 {len(messages)} 条消息")
             return messages
 
         except Exception as e:
-            logger.error(f"提取消息时出错: {e}")
+            logger.error("提取消息失败", error_type=type(e).__name__)
             messages.append(IMAMessage(
                 type=MessageType.SYSTEM,
                 content=str(response_data),
@@ -886,7 +902,8 @@ class IMAAPIClient:
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
         retry=retry_if_exception_type((aiohttp.ClientError, asyncio.TimeoutError)),
-        before_sleep=before_sleep_log(logger, "WARNING"),
+        before_sleep=_before_retry_sleep,
+        sleep=_sleep_before_retry,
         reraise=True
     )
     async def init_session(self, knowledge_base_id: Optional[str] = None) -> str:
@@ -894,10 +911,12 @@ class IMAAPIClient:
         kb_id = knowledge_base_id or getattr(self.config, 'knowledge_base_id', '7305806844290061')
 
         logger.info(f"🔄 初始化会话 (知识库: {kb_id})")
+        _enter_stage("auth_refresh")
         if not await self.ensure_valid_token():
             logger.error("❌ 无法获取有效的访问令牌")
             raise ValueError("Authentication failed - unable to obtain valid token")
-        
+
+        _enter_stage("init")
         session = await self._get_session()
 
         init_request = InitSessionRequest(
@@ -941,11 +960,11 @@ class IMAAPIClient:
                     logger.info("✅ 会话初始化成功")
                     return init_response.session_id
                 else:
-                    logger.error(f"❌ 会话初始化失败 (code: {init_response.code}): {init_response.msg}")
+                    logger.error("会话初始化失败", code=init_response.code)
                     raise ValueError(f"Session initialization failed (code: {init_response.code}): {init_response.msg}")
 
         except Exception as e:
-            logger.error(f"会话初始化异常: {e}")
+            logger.error("会话初始化异常", error_type=type(e).__name__)
             raise
 
     async def ask_question(
@@ -1021,9 +1040,11 @@ class IMAAPIClient:
             raise ValueError("Question cannot be empty")
 
         # 确保token有效
+        _enter_stage("auth_refresh")
         if not await self.ensure_valid_token():
             raise ValueError("Authentication failed - unable to obtain valid token")
 
+        _enter_stage("stream")
         # 如果没有提供 session_id，则动态初始化一个新会话（实现无状态/单次对话隔离）
         if not session_id:
             logger.debug("🔄 未提供 session_id，初始化临时会话...")
@@ -1062,7 +1083,6 @@ class IMAAPIClient:
             async for message in self._process_response(
                 response,
                 trace_id=trace_id,
-                question=question,
                 identify_session_expiry=identify_session_expiry,
             ):
                 message_count += 1
@@ -1166,13 +1186,16 @@ class IMAAPIClient:
             return "parse"
         return "response"
 
-    def _interrupted_result(self, messages: List[IMAMessage], exc: BaseException) -> AnswerResult:
+    def _interrupted_result(
+        self, messages: List[IMAMessage], exc: BaseException, stage: ErrorStage,
+    ) -> AnswerResult:
         partial = bool(self._extract_text_content(messages)) if messages else False
         return AnswerResult(
             status="partial" if partial else "failed",
             messages=messages,
             truncated=partial,
             error_category=self._error_category(exc),
+            error_stage=stage,
             error="回答已截断，未完整接收" if partial else "未收到完整有效回答",
             diagnostics=exc.diagnostics if isinstance(exc, StreamParseError) else None,
         )
@@ -1189,6 +1212,7 @@ class IMAAPIClient:
             raise ValueError(f"timeout 必须大于 0 且不超过 {MAX_ASK_TIMEOUT} 秒")
         started_at = time.monotonic()
         deadline = started_at + timeout
+        stage = _QueryStage()
         queue_finished_at: Optional[float] = None
         first_text_ms: Optional[int] = None
         attempts_started = 0
@@ -1214,7 +1238,11 @@ class IMAAPIClient:
                 # 任务实际开始执行时也检查，避免事件循环延迟导致过期后启动新操作。
                 if time.monotonic() >= deadline:
                     raise asyncio.TimeoutError
-                return await operation(*args, **kwargs)
+                token = _query_stage.set(stage)
+                try:
+                    return await operation(*args, **kwargs)
+                finally:
+                    _query_stage.reset(token)
 
             # Python 3.11 的 wait_for 可能在子任务同时完成时吞掉外部取消。
             task = asyncio.create_task(run())
@@ -1253,16 +1281,22 @@ class IMAAPIClient:
             attempts_started += 1
             return await self.init_session(knowledge_base_id=knowledge_base_id)
 
+        async def retry_wait(delay: float) -> None:
+            stage.value = "retry"
+            await within_deadline(asyncio.sleep, delay)
+
         async def attempt_request() -> AnswerResult:
             nonlocal last_messages, first_text_ms
             messages: List[IMAMessage] = []
             last_messages = messages
             gen = None
             try:
+                stage.value = "init"
                 session_id = await within_deadline(start_attempt)
                 gen = self._ask_question_once(question, session_id=session_id)
                 while True:
                     try:
+                        stage.value = "stream"
                         message = await within_deadline(gen.__anext__)
                         messages.append(message)
                         if (
@@ -1278,17 +1312,18 @@ class IMAAPIClient:
             except Exception as exc:
                 # 已交付的流片段不能与下一次请求拼接，也不能伪装成完整回答。
                 if any(msg.type == MessageType.TEXT and msg.content for msg in messages):
-                    return self._interrupted_result(messages, exc)
+                    return self._interrupted_result(messages, exc, stage.value)
                 raise
             finally:
                 if gen is not None:
                     await gen.aclose()
 
+            stage.value = "parse"
             codes = self._collect_system_codes(messages)
             if any(code != 0 for code in codes):
                 return AnswerResult(
                     status="failed", messages=messages,
-                    error_category="api", error=f"IMA 返回错误码: {codes}",
+                    error_category="api", error_stage="stream", error=f"IMA 返回错误码: {codes}",
                 )
             if not any(msg.type == MessageType.TEXT and msg.content.strip() for msg in messages):
                 raise ValueError("未收到有效回答文本")
@@ -1304,8 +1339,8 @@ class IMAAPIClient:
                             lambda exc: time.monotonic() < deadline
                             and self._should_retry_ask_exception(exc)
                         ),
-                        sleep=lambda delay: within_deadline(asyncio.sleep, delay),
-                        before_sleep=before_sleep_log(logger, "WARNING"),
+                        sleep=retry_wait,
+                        before_sleep=_before_retry_sleep,
                         reraise=True,
                     )
                     async for attempt in retryer:
@@ -1316,10 +1351,12 @@ class IMAAPIClient:
                                 raise
                             except ValueError as exc:
                                 if self._is_login_expired_error(str(exc)):
+                                    stage.value = "auth_refresh"
                                     if not await within_deadline(self.refresh_token):
                                         raise AuthenticationError(self._build_auth_error_message()) from exc
                                     return await attempt_request()
                                 raise
+                    stage.value = "retry"
                     raise ValueError("问答重试耗尽")
 
                 for code3_retry_used in range(3):
@@ -1329,11 +1366,12 @@ class IMAAPIClient:
                     if code3_retry_used >= 2:
                         return finalize(result)
                     delay = min(4.0 * (2 ** code3_retry_used), 16.0) + random.uniform(0.2, 0.8)
-                    await within_deadline(asyncio.sleep, delay)
+                    await retry_wait(delay)
+                stage.value = "retry"
                 raise ValueError("Code=3 重试耗尽")
         except Exception as exc:
-            logger.error("问答失败", error_type=type(exc).__name__, question_length=len(question))
-            return finalize(self._interrupted_result(last_messages, exc))
+            logger.error("问答失败", error_type=type(exc).__name__, error_stage=stage.value)
+            return finalize(self._interrupted_result(last_messages, exc, stage.value))
 
     def _extract_text_content(self, messages: List[IMAMessage]) -> str:
         """从消息列表中提取文本内容 - 仅提取文本类型的消息"""

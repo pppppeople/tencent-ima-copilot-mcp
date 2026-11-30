@@ -152,7 +152,7 @@ npx @modelcontextprotocol/inspector
 - 本地 `ima-query`/`query_ima.py` 会对 loopback MCP 地址绕过系统代理，避免 macOS 代理设置截获本机连接。
 - **私人运行目录**: `IMA_RUNTIME_DIR`，默认 `~/.claude/ima/`；日志不写入项目源码目录。
 - **日志文件**: `<IMA_RUNTIME_DIR>/logs/debug/ima_server_YYYYMMDD_HHMMSS.log`（Loguru 自动生成和管理）
-- **原始 SSE 日志**: `<IMA_RUNTIME_DIR>/logs/debug/raw/sse_*.log`（需显式启用。检测到 SSE 解析异常时仅记录下述安全诊断摘要）
+- **SSE 传输统计**: `<IMA_RUNTIME_DIR>/logs/debug/raw/sse_*.log`（需显式启用。检测到 SSE 解析异常时在服务日志记录安全诊断摘要）
 
 ## 自动生成文件的归属
 
@@ -160,7 +160,7 @@ npx @modelcontextprotocol/inspector
 | --- | --- | --- |
 | 私人认证配置 | `${IMA_ENV_FILE:-~/.claude/ima/.env}` | 登录态助手更新此文件，权限 `0600`；不是交付物 |
 | MCP 日志 | `${IMA_RUNTIME_DIR:-~/.claude/ima}/logs/debug/` | 时间批次日志与轮转由 Loguru 管理 |
-| 原始 SSE 错误日志 | `<IMA_RUNTIME_DIR>/logs/debug/raw/` | 仅启用原始日志且未检测到解析异常时生成，不放源码或公开输出目录 |
+| SSE 传输统计 | `<IMA_RUNTIME_DIR>/logs/debug/raw/` | 启用 `IMA_ENABLE_RAW_LOGGING` 后按需写入计数、耗时和错误类型 |
 | 登录态接收器日志 | `<IMA_RUNTIME_DIR>/logs/ima_auth_receiver.log` | 接收器自己的运行日志 |
 | 测试、覆盖率与开发环境 | `.pytest_cache/`、`.coverage`、`htmlcov/`、`.venv/` | 工具管理并忽略，不当作业务交付物 |
 
@@ -276,14 +276,14 @@ knowledge_base_id: "7305806844290061"
 - 当取消传到 `ask_question_complete()` 的本地任务时，排队、流读取和 `Code=3` 退避会停止，取消以 `CancelledError` 传回调用方，不触发重试。若已打开 HTTP 响应或取得并发配额，退出时会关闭响应、归还配额，供后续问答使用。配额交接时仍会传递取消。网络断开是否触发 MCP 服务端任务取消取决于传输层和框架。
 - 直接调用 `IMAAPIClient.ask_question(question, session_id=...)` 复用会话时，如果正常读完的 SSE 或 JSON 问答响应没有回答文本，且返回已有的会话失效信号（`41`、`110031`、`token session expired`、`会话已过期`），客户端用现有 `init_session()` 按配置的默认知识库重建一次，用新会话重试同一问题一次。同一个客户端内重叠复用同一旧会话的请求共享重建结果，调用结束后释放这份内存状态。已经收到回答文本、认证失败、传输失败及其他错误均不触发重建。省略 `session_id` 的调用和 `ask_question_complete()` 沿用各自的新会话流程。
 - 一个 HTTP 响应按 `Content-Type` 只选择一次 JSON 或 SSE 解析。SSE 增量消费，支持旧文本格式、引用、跨块 UTF-8 及无末尾换行；不再按 chunk 数重放整段响应。坏帧局部跳过后仍解析后续帧，但最终显式标为解析异常，不能报完整成功。
-- `ask_question_complete()` 返回 `AnswerResult`（原先为消息列表）：`status` 为 `complete` / `partial` / `failed`，另含 `messages`、`references`、`truncated`、`error_category`、`error`。旧文本/参考资料提取函数继续接收 `result.messages`；需要可追溯来源时读取 `result.references`。
+- `ask_question_complete()` 返回 `AnswerResult`（原先为消息列表）：`status` 为 `complete` / `partial` / `failed`，另含 `messages`、`references`、`truncated`、`error_category`、`error_stage`、`error`。旧文本/参考资料提取函数继续接收 `result.messages`；需要可追溯来源时读取 `result.references`。
 - `references` 是规范化引用列表，每项含 `title`（标题）、`source_id`（原始 media ID）、`url`（原始 `jump_url`，SSE 也支持 `jumpUrl`）、`order`（从 1 开始的首次出现顺序）。缺失或空白字段为 `null`，无来源字段的空条目不输出；不生成标题、标识或链接。按非空 ID 优先、否则链接、再否则标题去重，保留首次条目的字段，不合并不同 ID 的同名来源；顺序与上游 `index` 无关。三种状态均保留已解析引用，包括只有引用的失败及无文本重试前的引用；重试后的回答不拼接先前回答。旧 `messages` 及格式化参考资料不去重、不改写。
 - 每条回答的 `AnswerResult` 和 MCP `structuredContent` 都提供 `reference_count` 和 `reference_status`。计数为最终规范化 `references` 的长度，有引用为 `present`，空列表为 `absent`（计数为 `0`）。引用状态与 `complete` / `partial` / `failed` 独立，只有引用而无有效正文的结果仍为 `failed`。引用数量不能用于判断回答可信度。`absent` 仅表示本次结果未返回可用引用，不能据此推断知识库没有相关资料或回答错误。
 - `complete` 表示正常读到 EOF、收到有效回答文本且无 API 错误码；完整回答与参考资料的格式保持不变。当前兼容协议不强制要求 `[DONE]`，所以无法识别未报告传输错误的服务端提前 EOF。
 - 超时、载荷错误、网络断开、坏帧等发生后，已有文本返回 `partial`，`truncated=true`，文本明确附加“截断”提示并保留错误类别；没有可用文本则为 `failed`。部分回答不自动重发或拼接另一请求的回答。
-- SSE 解析异常按单条 HTTP 响应生成 `diagnostics`，写入服务日志。由该异常结束的问答也在 `AnswerResult` 和 MCP `structuredContent` 中提供摘要。`frames_total` 是已尝试解析的数据帧数，包含有效但不产生文本的帧，排除空行、注释、控制字段、空 `data:` 和 `[DONE]`。`frames_invalid` 是其中解析失败的帧数。`last_event` 是最近一次解析异常的固定分类，取值为 `invalid_json`、`invalid_frame` 或 `invalid_utf8`。UTF-8 解码失败的位置无法可靠划分为数据帧，因此只更新异常分类。摘要只包含这三个字段，无问题、回答、原始帧、Cookie、认证头或异常原文。检测到解析异常的响应即使启用了原始日志也不落盘。正常回答仍返回 `complete`，MCP 省略 `diagnostics`。
+- SSE 解析异常按单条 HTTP 响应生成 `diagnostics`，写入服务日志。由该异常结束的问答也在 `AnswerResult` 和 MCP `structuredContent` 中提供摘要。`frames_total` 是已尝试解析的数据帧数，包含有效但不产生文本的帧，排除空行、注释、控制字段、空 `data:` 和 `[DONE]`。`frames_invalid` 是其中解析失败的帧数。`last_event` 是最近一次解析异常的固定分类，取值为 `invalid_json`、`invalid_frame` 或 `invalid_utf8`。UTF-8 解码失败的位置无法可靠划分为数据帧，因此只更新异常分类。摘要只包含这三个字段，无问题、回答、原始帧、Cookie、认证头或异常原文。检测到解析异常时，诊断摘要写入服务日志。正常回答仍返回 `complete`，MCP 省略 `diagnostics`。
 - 刷新 Token 的网络异常继续抛给 Tenacity 重试，不转换为认证失败；明确认证失败不按网络错误重试。在预算内，未收到文本的瞬态问答故障继续重试，`Code=3` 重试耗尽返回失败。
-- MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error`、`references`、`reference_count`、`reference_status`；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
+- MCP 的 `structuredContent` 含 `ok`、`status`、`truncated`、`error_category`、`error_stage`、`error`、`references`、`reference_count`、`reference_status`；部分或失败结果同时设置协议 `isError=true`。类别包括 `timeout`、`payload`、`network`、`parse`、`authentication`、`api`、`response`，参数/初始化错误使用 `validation` / `configuration`。
 - `query_ima.py` / `ima-query` 从结构化状态及 MCP 错误标志判断 `ok`，不再猜测 `[ERROR]` 文本前缀；缺少结果契约时不报成功。JSON 输出保留 `question`、`answer`、`status`、`truncated`、`error_category` 等旧字段，新增 `references`（旧服务未提供时为 `[]`）；部分/失败时 `ok=false`，退出码为 2；调用异常退出码为 1。更新消费方时需配套更新 MCP 服务端，旧服务的无结构化结果不视为完整成功。
 
 #### 可选的引用优先精简输出
@@ -323,7 +323,24 @@ JSON 顶层包含 `ok`、`question` 和按查询顺序排列的 `results`。每�
 | `first_text_ms` | 到收到第一段非空白回答正文的耗时，含排队和此前重试。引用、状态帧和空白不计作正文，无正文时为 `null` |
 | `retry_count` | 首次尝试后实际启动的完整问答尝试数，包括瞬态故障重试、`Code=3` 重试和认证恢复后的再次尝试。每次尝试从会话初始化开始计，刷新 Token 或会话初始化自身的内部重试不单列，退避超时而未再次尝试时也不计 |
 
-现有服务日志以 INFO 级别为每个问答终态写入一条「问答耗时与重试统计」，统计对象仅包含上述四个数字或 `null`，无问题正文、回答内容、Cookie 或 BKN。统计无需开启原始 SSE 日志。进入问答前即被拒绝的请求没有 `metrics`，CLI 遇到缺少该字段的响应时输出 `metrics: null`。
+现有服务日志以 INFO 级别为每个问答终态写入一条「问答耗时与重试统计」，统计对象仅包含上述四个数字或 `null`，无问题正文、回答内容、Cookie 或 BKN。统计默认写入服务日志。进入问答前即被拒绝的请求没有 `metrics`，CLI 遇到缺少该字段的响应时输出 `metrics: null`。
+
+#### 查询阶段错误定位
+
+`AnswerResult`、两个问答工具的 `structuredContent` 和 CLI 问答 JSON（含对照查询各项）都提供 `error_stage`。该字段标记本次失败所在的代码阶段，`error_category` 继续描述错误类型，`recovery_action` 和 `suggested_action` 仍按结果状态与错误类别给出建议。
+
+| `error_stage` | 失败位置 |
+| --- | --- |
+| `queue` | 等待问答并发配额 |
+| `auth_refresh` | 检查或刷新 Token，包括认证恢复时发起的刷新 |
+| `init` | 创建 IMA 会话，包括解码会话初始化响应 |
+| `stream` | 发起问答请求、读取响应载荷，或收到 IMA 问答错误码 |
+| `parse` | 解码或解析问答响应，或校验回答是否含有效正文 |
+| `retry` | 等待内部重试退避，例如退避期间耗尽本次问答预算 |
+
+重试实际发起后，失败阶段按新一次操作标注。例如，退避时超时为 `retry` / `timeout`，再次读取时超时为 `stream` / `timeout`。连续收到 `Code=3` 直至重试额度用完时，最终结果为 `stream` / `api`。完整成功、进入问答流程前的校验或配置错误，以及 CLI 无法取得阶段信息时，`error_stage` 为 `null`。
+
+问答诊断只记录阶段、错误类型、计数等信息。启用 `IMA_ENABLE_RAW_LOGGING` 时，沿用原目录保存 SSE 传输统计。服务日志和统计文件均不写入问题正文、回答内容或凭证。
 
 #### 错误恢复建议
 

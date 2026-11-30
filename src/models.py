@@ -177,6 +177,9 @@ _RECOVERY_BY_CATEGORY = {
 _UNKNOWN_RECOVERY = _RecoveryAdvice(False, "inspect_error", "检查服务日志中的失败原因。")
 
 
+ErrorStage = Literal["queue", "auth_refresh", "init", "stream", "parse", "retry"]
+
+
 class AnswerResult(BaseModel):
     """一次问答的终态；部分回答不可作为完整成功交付。"""
     status: Literal["complete", "partial", "failed"]
@@ -184,6 +187,7 @@ class AnswerResult(BaseModel):
     references: List[AnswerReference] = Field(default_factory=list)
     truncated: bool = False
     error_category: Optional[str] = None
+    error_stage: Optional[ErrorStage] = None
     error: Optional[str] = None
     diagnostics: Optional[SSEParseDiagnostics] = None
     metrics: Optional[QueryMetrics] = None
@@ -332,10 +336,10 @@ class IMAConfig(BaseModel):
     timeout: int = Field(30, description="请求超时时间（秒）")
     retry_count: int = Field(3, description="重试次数")
     ask_concurrency_limit: int = Field(1, description="问答并发上限")
-    enable_raw_logging: bool = Field(False, description="Enable writing raw SSE responses to disk")
-    raw_log_dir: Optional[str] = Field(None, description="Directory for raw SSE logs")
-    raw_log_max_bytes: int = Field(1048576, description="Maximum bytes saved per raw response")
-    raw_log_on_success: bool = Field(False, description="Save raw response even when successful")
+    enable_raw_logging: bool = Field(False, description="Enable writing SSE metadata to disk")
+    raw_log_dir: Optional[str] = Field(None, description="Directory for SSE metadata logs")
+    raw_log_max_bytes: int = Field(1048576, description="Legacy setting for raw response bodies")
+    raw_log_on_success: bool = Field(False, description="Save SSE metadata even when successful")
 
     # 元数据
     created_at: datetime = Field(default_factory=datetime.now)

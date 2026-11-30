@@ -200,6 +200,7 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, compact):
     expected = {
         "ok": True, "question": "test", "answer": "第一行\n\n第二行。",
         "status": "complete", "truncated": False, "error_category": None,
+        "error_stage": None,
         "retryable": False, "recovery_action": None, "suggested_action": None,
         "references": [{"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1}],
         "metrics": None,
@@ -248,7 +249,7 @@ async def test_mcp_protocol_preserves_completeness_and_text(
     assert result.is_error is (status != "complete")
     assert result.structured_content == {
         "ok": status == "complete", "status": status, "truncated": status == "partial",
-        "error_category": category, "error": parsed.error,
+        "error_category": category, "error_stage": parsed.error_stage, "error": parsed.error,
         "retryable": False,
         "recovery_action": {"complete": None, "partial": "review_partial", "failed": "inspect_response"}[status],
         "suggested_action": parsed.suggested_action,
@@ -448,5 +449,6 @@ async def test_query_does_not_infer_success_or_failure_from_text_prefix(monkeypa
         payload = await query_ima.query("test")
         assert payload["ok"] is False and payload["status"] == "failed"
         assert payload["references"] == []
+        assert payload["error_stage"] is None
         assert payload["retryable"] is False
         assert payload["recovery_action"] is None and payload["suggested_action"] is None

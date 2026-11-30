@@ -14,6 +14,7 @@ import aiohttp
 import httpx
 import pytest
 from fastmcp import Client
+from loguru import logger
 
 import query_ima
 
@@ -47,6 +48,9 @@ class ReplayResponse:
 
     async def json(self):
         return self.payload
+
+    async def read(self):
+        return json.dumps(self.payload).encode()
 
     async def text(self):
         return json.dumps(self.payload)
@@ -218,6 +222,7 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
             "status": "complete",
             "truncated": False,
             "error_category": None,
+            "error_stage": None,
             "error": None,
             "retryable": False,
             "recovery_action": None,
@@ -365,9 +370,11 @@ def test_compare_cli_matches_single_results(capsys, compare_replay, mode):
         if kb_id == "kb-fail":
             assert single_code == 2 and result["status"] == "failed"
             assert result["error_category"] == "api" and "17" in result["error"]
+            assert result["error_stage"] == "stream"
             assert result["references"] == []
         else:
             assert single_code == 0 and result["status"] == "complete"
+            assert result["error_stage"] is None
             assert result["answer"].startswith(f"{kb_id} 的回答")
             assert [ref["source_id"] for ref in result["references"]] == [f"ref-{kb_id}"]
             if mode:
@@ -382,6 +389,7 @@ def test_compare_cli_timeout_applies_to_each_kb(capsys, compare_replay):
     assert code == 2
     assert timed_out["status"] == "failed"
     assert timed_out["error_category"] == "timeout" and timed_out["error"]
+    assert timed_out["error_stage"] == "stream"
     assert completed["status"] == "complete"
     assert events == [("init", "kb-a"), ("init", "kb-b"), ("qa", "kb-b")]
 
@@ -407,8 +415,118 @@ def test_compare_cli_continues_after_mcp_connection_error(monkeypatch, capsys, c
     assert results[1]["knowledge_base_id"] == "kb-fail"
     assert results[1]["error"] == "synthetic MCP disconnect"
     assert results[1]["error_category"] == "network"
+    assert results[1]["error_stage"] is None
     assert results[1]["answer"] == "" and results[1]["references"] == []
     assert events == [("init", "kb-a"), ("qa", "kb-a"), ("init", "kb-b"), ("qa", "kb-b")]
+
+
+@pytest.mark.parametrize(
+    "scenario, stage, category, action, retryable",
+    [
+        ("queue", "queue", "timeout", "retry_once_after_backoff", True),
+        ("refresh_rejected", "auth_refresh", "authentication", "reauthenticate_manually", False),
+        ("init_json", "init", "parse", "inspect_parse_diagnostics", False),
+        ("stream", "stream", "timeout", "retry_once_after_backoff", True),
+        ("qa_json_read", "stream", "payload", "retry_once_after_backoff", True),
+        ("qa_json", "parse", "parse", "inspect_parse_diagnostics", False),
+        ("partial_sse", "parse", "parse", "review_partial", False),
+        ("code3_wait", "retry", "timeout", "retry_once_after_backoff", True),
+        ("transient_wait", "retry", "timeout", "retry_once_after_backoff", True),
+        ("init_wait", "retry", "timeout", "retry_once_after_backoff", True),
+        ("code3_exhausted", "stream", "api", "inspect_api_error", False),
+        ("success", None, None, None, False),
+    ],
+)
+async def test_query_error_stage_replay(
+    monkeypatch, tmp_path, offline_environment, scenario, stage, category, action, retryable,
+):
+    from src import ima_client as ima_module
+
+    config = offline_environment.get_config()
+    config.retry_count = int(scenario == "transient_wait")
+    config.enable_raw_logging = True
+    config.raw_log_on_success = True
+    config.raw_log_dir = str(tmp_path / "query-stats")
+    client = ima_module.IMAAPIClient(config)
+    question, answer = "private-question-sentinel", "private-answer-sentinel"
+    secret_detail = f"{question} {answer} replay-refresh replay-bkn"
+    frames = [{"Text": answer}]
+    if scenario.startswith("code3_"):
+        frames = [{"Code": 3, "Msg": secret_detail}]
+    calls, waits, logs = [], [], []
+
+    async def invalid_json():
+        raise json.JSONDecodeError("invalid synthetic data", secret_detail, 0)
+
+    async def incomplete_payload():
+        raise aiohttp.ClientPayloadError(secret_detail)
+
+    async def replay_request(session, method, url, **kwargs):
+        assert method == "POST"
+        path = urlsplit(str(url)).path
+        calls.append(path)
+        if path == client.refresh_endpoint:
+            if scenario == "refresh_rejected":
+                return ReplayResponse(payload={"code": 41, "msg": secret_detail})
+            return ReplayResponse(payload={"code": 0, "msg": "ok", "token": "replay-access"})
+        if path == client.init_session_endpoint:
+            if scenario == "init_wait":
+                raise TimeoutError(secret_detail)
+            response = ReplayResponse(payload={"code": 0, "msg": "ok", "session_id": "test"})
+            if scenario == "init_json":
+                response.json = invalid_json
+            return response
+        assert path == client.api_endpoint
+        if scenario in {"stream", "transient_wait"}:
+            raise TimeoutError(secret_detail)
+        if scenario in {"qa_json", "qa_json_read"}:
+            response = ReplayResponse()
+            response.json = invalid_json
+            if scenario == "qa_json_read":
+                response.read = incomplete_payload
+            return response
+        response = ReplayResponse(frames=frames)
+        if scenario == "partial_sse":
+            response.body = b"data: {bad frame}\n\n" + response.body
+        return response
+
+    async def inject_wait(delay):
+        waits.append(delay)
+        if scenario != "code3_exhausted":
+            raise TimeoutError(secret_detail)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", replay_request)
+    monkeypatch.setattr(
+        ima_module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": inject_wait}),
+    )
+    if scenario == "queue":
+        async def acquire():
+            raise TimeoutError(secret_detail)
+
+        monkeypatch.setattr(client._ask_semaphore, "acquire", acquire)
+    sink = logger.add(logs.append, level="DEBUG", format="{message} {extra}")
+    try:
+        result = await client.ask_question_complete(question)
+    finally:
+        logger.remove(sink)
+        await client.close()
+
+    expected_status = "complete" if stage is None else "partial" if scenario == "partial_sse" else "failed"
+    assert result.status == expected_status
+    assert (result.error_stage, result.error_category, result.recovery_action) == (stage, category, action)
+    assert result.retryable is retryable
+    assert bool(result.suggested_action) is (action is not None)
+    assert len(waits) == (2 if scenario == "code3_exhausted" else int(stage == "retry"))
+    if scenario == "queue":
+        assert calls == []
+    combined_logs = "".join(logs)
+    if scenario == "success":
+        (stats_file,) = list((tmp_path / "query-stats").glob("sse_*.log"))
+        stats = stats_file.read_text()
+        assert json.loads(stats)["response_bytes"] > 0
+        combined_logs += stats
+    for private_value in (question, answer, "replay-refresh", "replay-access", "replay-bkn"):
+        assert private_value not in combined_logs
 
 
 @pytest.mark.parametrize("timeout", ["0", "-1", "301", "nan"])

@@ -49,6 +49,10 @@ class Response:
         self.json_reads += 1
         return self.data
 
+    async def read(self):
+        if self.error:
+            raise self.error
+
     def close(self):
         self.closed = True
 
@@ -421,7 +425,7 @@ async def test_fresh_session_keeps_original_expiry_behavior(client, monkeypatch,
 
 
 async def collect(client, response):
-    return [msg async for msg in client._process_response(response, trace_id="test", question="test")]
+    return [msg async for msg in client._process_response(response, trace_id="test")]
 
 
 @pytest.mark.parametrize("frames", [

@@ -132,6 +132,7 @@ def _answer_tool_result(
         "status": result.status,
         "truncated": result.truncated,
         "error_category": result.error_category,
+        "error_stage": result.error_stage,
         "error": result.error,
         "retryable": result.retryable,
         "recovery_action": result.recovery_action,
@@ -231,7 +232,7 @@ async def ensure_client_ready():
                     ima_client = IMAAPIClient(config)
                     logger.debug("✅ IMA 客户端初始化成功")
                 except Exception as e:
-                    logger.exception("❌ IMA 客户端初始化失败")
+                    logger.error("❌ IMA 客户端初始化失败", error_type=type(e).__name__)
                     return False
     
     # Token 校验留在问答链路内，网络错误由其 Tenacity 重试及结果契约处理。
