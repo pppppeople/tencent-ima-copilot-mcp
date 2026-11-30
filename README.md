@@ -171,6 +171,23 @@ npx @modelcontextprotocol/inspector
 
 ## 可用的 MCP 工具
 
+### 已配置知识库发现
+
+调用 MCP 工具 `ima_list_kbs` 可查看服务已加载的知识库配置，无需参数。CLI 可直接读取本地配置，无需启动服务。
+
+```bash
+python query_ima.py --list-kbs
+# 安装后也可使用 ima-query --list-kbs
+```
+
+两者返回相同结构，例如 `{"knowledge_bases":[{"id":"kb-example","name":"kb-example"}]}`。
+目前没有名称配置，`name` 与 `id` 相同。非空的多 ID 配置优先，去掉空项和重复项并保留原有顺序。
+未配置时返回 `{"knowledge_bases":[]}`。结果只包含配置中的 ID 和名称，不输出凭证、不访问网络，
+也不校验 ID 在腾讯 IMA 中是否存在或可访问。
+
+CLI 默认读取 `~/.claude/ima/.env`，可用 `IMA_ENV_FILE` 指定其他文件，环境变量覆盖文件同名配置。
+配置文件无法读取或解析时，CLI 返回错误并以状态码 `1` 退出。空列表为正常结果，退出码为 `0`。
+
 ### 本地知识库配置自检（无需启动服务）
 
 ```bash

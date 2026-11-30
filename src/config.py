@@ -6,6 +6,7 @@ import uuid
 import base64
 import secrets
 from datetime import datetime
+from functools import cached_property
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
@@ -13,6 +14,27 @@ from pydantic import AliasChoices, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .models import IMAConfig
+
+
+def _parse_knowledge_base_ids(raw_value: Optional[str]) -> List[str]:
+    if not raw_value:
+        return []
+
+    parsed_ids: List[str] = []
+    for item in raw_value.split(","):
+        candidate = item.strip()
+        if candidate and candidate not in parsed_ids:
+            parsed_ids.append(candidate)
+
+    return parsed_ids
+
+
+def configured_knowledge_bases(
+    single: Optional[str], multiple: Optional[str]
+) -> dict[str, list[dict[str, str]]]:
+    """Return only the explicitly configured knowledge base metadata."""
+    ids = _parse_knowledge_base_ids(multiple) or _parse_knowledge_base_ids(single)
+    return {"knowledge_bases": [{"id": kb_id, "name": kb_id} for kb_id in ids]}
 
 
 class AppConfig(BaseSettings):
@@ -110,9 +132,15 @@ class ConfigManager:
     """简化的配置管理器 - 基于环境变量"""
 
     def __init__(self):
-        self.app_config = AppConfig()
-        self.env_config = IMAEnvironmentConfig()
         self._ima_config: Optional[IMAConfig] = None
+
+    @cached_property
+    def app_config(self) -> AppConfig:
+        return AppConfig()
+
+    @cached_property
+    def env_config(self) -> IMAEnvironmentConfig:
+        return IMAEnvironmentConfig()
 
     def _generate_missing_params(self, config_data: Dict[str, Any]) -> Dict[str, Any]:
         """自动生成缺失的参数"""
@@ -134,37 +162,21 @@ class ConfigManager:
 
         return config_data
 
-    @staticmethod
-    def _parse_knowledge_base_ids(raw_value: Optional[str]) -> List[str]:
-        if not raw_value:
-            return []
-
-        parsed_ids: List[str] = []
-        for item in raw_value.split(","):
-            candidate = item.strip()
-            if candidate and candidate not in parsed_ids:
-                parsed_ids.append(candidate)
-
-        return parsed_ids
-
     def load_config(self, auto_generate: bool = True) -> Optional[IMAConfig]:
         """从环境变量加载配置"""
         try:
-            configured_single_kb_id = (self.env_config.knowledge_base_id or "").strip()
-            configured_single_kb_ids = self._parse_knowledge_base_ids(configured_single_kb_id)
-            configured_multi_kb_ids = self._parse_knowledge_base_ids(self.env_config.knowledge_base_ids)
+            configured_single_kb_ids = _parse_knowledge_base_ids(self.env_config.knowledge_base_id)
+            configured_multi_kb_ids = _parse_knowledge_base_ids(self.env_config.knowledge_base_ids)
 
             if configured_multi_kb_ids:
                 resolved_kb_id = configured_multi_kb_ids[0]
                 resolved_kb_ids = configured_multi_kb_ids
-            elif configured_single_kb_id and len(configured_single_kb_ids) == 1:
-                resolved_kb_id = configured_single_kb_id
-                resolved_kb_ids = [configured_single_kb_id]
-            elif len(configured_single_kb_ids) > 1 and not configured_multi_kb_ids:
-                logger.warning(
-                    "检测到 IMA_KNOWLEDGE_BASE_ID 包含多个值，将按多知识库模式处理；"
-                    "建议改用 IMA_KNOWLEDGE_BASE_IDS"
-                )
+            elif configured_single_kb_ids:
+                if len(configured_single_kb_ids) > 1:
+                    logger.warning(
+                        "检测到 IMA_KNOWLEDGE_BASE_ID 包含多个值，将按多知识库模式处理；"
+                        "建议改用 IMA_KNOWLEDGE_BASE_IDS"
+                    )
                 resolved_kb_id = configured_single_kb_ids[0]
                 resolved_kb_ids = configured_single_kb_ids
             else:
@@ -224,8 +236,8 @@ class ConfigManager:
             if not value or value.strip() == "":
                 return False, f"Missing required environment variable: {name}"
 
-        single_kb_ids = self._parse_knowledge_base_ids((self.env_config.knowledge_base_id or "").strip())
-        multi_kb_ids = self._parse_knowledge_base_ids(self.env_config.knowledge_base_ids)
+        single_kb_ids = _parse_knowledge_base_ids(self.env_config.knowledge_base_id)
+        multi_kb_ids = _parse_knowledge_base_ids(self.env_config.knowledge_base_ids)
 
         if not single_kb_ids and not multi_kb_ids:
             return False, "Missing required environment variable: IMA_KNOWLEDGE_BASE_ID or IMA_KNOWLEDGE_BASE_IDS"

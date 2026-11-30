@@ -17,7 +17,7 @@ from fastmcp.tools.tool import ToolResult
 from loguru import logger
 from pydantic import Field
 
-from src.config import config_manager, get_config, get_app_config
+from src.config import config_manager, configured_knowledge_bases, get_config, get_app_config
 from src.ima_client import MAX_ASK_TIMEOUT, IMAAPIClient
 from src.models import AnswerResult
 
@@ -283,6 +283,13 @@ async def ask_with_kb(
         return await _ask_with_target_kb(question, knowledge_base_id, timeout)
 
 
+@mcp.tool()
+def ima_list_kbs() -> dict[str, list[dict[str, str]]]:
+    """列出服务已配置的知识库 ID 和名称，无需访问腾讯 IMA。"""
+    settings = config_manager.env_config
+    return configured_knowledge_bases(settings.knowledge_base_id, settings.knowledge_base_ids)
+
+
 @mcp.resource("ima://config")
 def get_config_resource() -> str:
     """获取当前配置信息（不包含敏感数据）"""
@@ -332,6 +339,7 @@ def get_help_resource() -> str:
 ## 工具
 - `ask`: 向 IMA 知识库询问问题
 - `ask_with_kb`: 向指定知识库询问问题（多知识库模式推荐）
+- `ima_list_kbs`: 列出服务已配置的知识库
 
 ## 资源
 - `ima://config`: 查看配置信息

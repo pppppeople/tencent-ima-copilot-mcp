@@ -26,13 +26,13 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 SERVER_CHECK_TIMEOUT = 3.0
 
 
-def check_config(knowledge_base_id: str | None = None) -> dict[str, Any]:
-    """Inspect local inputs only; never initialize clients or write configuration."""
+def _read_local_config() -> tuple[dict[str, str | None], list[str]]:
+    """Read local settings without initializing clients or writing files."""
     from dotenv import dotenv_values
     from dotenv.parser import parse_stream
 
     errors: list[str] = []
-    values: dict[str, Any] = {}
+    values: dict[str, str | None] = {}
     explicit_file = "IMA_ENV_FILE" in os.environ
     filename = os.environ.get("IMA_ENV_FILE", "~/.claude/ima/.env")
     try:
@@ -54,19 +54,26 @@ def check_config(knowledge_base_id: str | None = None) -> dict[str, Any]:
     # Match BaseSettings' case-insensitive, environment-over-file precedence.
     values = {key.lower(): value for key, value in values.items()}
     values.update({key.lower(): value for key, value in os.environ.items()})
+    return values, errors
 
-    def value(*names: str) -> str:
-        for name in names:
-            if name.lower() in values:
-                return (values[name.lower()] or "").strip()
-        return ""
+
+def _config_value(values: dict[str, str | None], *names: str) -> str:
+    for name in names:
+        if name.lower() in values:
+            return (values[name.lower()] or "").strip()
+    return ""
+
+
+def check_config(knowledge_base_id: str | None = None) -> dict[str, Any]:
+    """Inspect local inputs only; never initialize clients or write configuration."""
+    values, errors = _read_local_config()
 
     for name in ("IMA_X_IMA_COOKIE", "IMA_X_IMA_BKN"):
-        if not value(name):
+        if not _config_value(values, name):
             errors.append(f"缺少必需配置或值为空：{name}")
 
-    single = value("IMA_KNOWLEDGE_BASE_ID", "knowledgeBaseId")
-    multiple = value("IMA_KNOWLEDGE_BASE_IDS", "knowledgeBaseIds")
+    single = _config_value(values, "IMA_KNOWLEDGE_BASE_ID", "knowledgeBaseId")
+    multiple = _config_value(values, "IMA_KNOWLEDGE_BASE_IDS", "knowledgeBaseIds")
     kb_ids = [item.strip() for item in (multiple or single).split(",") if item.strip()]
     # A list containing only separators is empty, so fall back as ConfigManager does.
     if not kb_ids:
@@ -204,8 +211,29 @@ def main() -> None:
         action="store_true",
         help="Check loopback MCP connection and tool list",
     )
+    checks.add_argument(
+        "--list-kbs",
+        action="store_true",
+        help="List locally configured knowledge bases without HTTP requests",
+    )
     args = parser.parse_args()
 
+    if args.list_kbs:
+        if args.question is not None or args.kb is not None:
+            parser.error("--list-kbs 不能和 question 或 --kb 一起使用")
+        values, errors = _read_local_config()
+        if errors:
+            print(json.dumps({"errors": errors}, ensure_ascii=False))
+            sys.exit(1)
+
+        from src.config import configured_knowledge_bases
+
+        payload = configured_knowledge_bases(
+            _config_value(values, "IMA_KNOWLEDGE_BASE_ID", "knowledgeBaseId"),
+            _config_value(values, "IMA_KNOWLEDGE_BASE_IDS", "knowledgeBaseIds"),
+        )
+        print(json.dumps(payload, ensure_ascii=False))
+        sys.exit(0)
     if args.check_config:
         payload = check_config(args.kb)
         print(json.dumps(payload, ensure_ascii=False))
@@ -226,7 +254,7 @@ def main() -> None:
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0 if payload["ok"] else 1)
     if args.question is None:
-        parser.error("必须提供 question，或使用 --check-config 或 --check-server")
+        parser.error("必须提供 question，或使用 --list-kbs、--check-config 或 --check-server")
 
     try:
         payload = asyncio.run(query(args.question, args.kb))
