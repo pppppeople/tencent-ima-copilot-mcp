@@ -14,11 +14,12 @@ import html
 import os
 import re
 import subprocess
+from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-from update_cookie import ENV_FILE, parse_headers_block, update_env
+from update_cookie import ENV_FILE, parse_headers_block, update_env, validate_env_value, write_env_values
 
 
 HOST = "127.0.0.1"
@@ -27,10 +28,10 @@ LABEL = "com.pp.ima-copilot-mcp"
 PROJECT_DIR = Path(__file__).parent
 RUNTIME_DIR = Path(os.environ.get("IMA_RUNTIME_DIR", Path.home() / ".claude/ima")).expanduser()
 LOG_FILE = RUNTIME_DIR / "logs" / "ima_auth_receiver.log"
-FIXED_KNOWLEDGE_BASE_ID = "7321325798449611"
+UPDATE_LOCK = Lock()
 
 
-BOOKMARKLET = r"""javascript:(()=>{alert('御札已发动。少女祈祷中：接下来我会监听 IMA 请求；现在在目标知识库里问一句。');const endpoint='http://127.0.0.1:8787/ima-auth';const norm=h=>{const out={};if(!h)return out;if(typeof Headers!=='undefined'&&h instanceof Headers){h.forEach((v,k)=>out[k.toLowerCase()]=v);return out}if(Array.isArray(h)){for(const [k,v]of h)out[String(k).toLowerCase()]=String(v);return out}for(const k of Object.keys(h))out[k.toLowerCase()]=String(h[k]);return out};const pickKb=x=>{try{if(!x)return null;if(typeof x==='string'){let m=x.match(/knowledgeBaseId%22%3A%22(\d{8,})|knowledgeBaseId[\"'=:%]+(\d{8,})|relatedUrl[\"'=:%]+(\d{8,})|(?:knowledge_base_id|knowledgeBaseId)[^0-9]{0,20}(\d{8,})|(?:kb|wiki|wikis|knowledge)[^0-9]{0,20}(\d{8,})/i);return m&&(m[1]||m[2]||m[3]||m[4]||m[5])}if(typeof x==='object'){for(const [k,v]of Object.entries(x)){if(/knowledge.?base.?id|relatedurl/i.test(k)&&String(v).match(/^\d{8,}$/))return String(v);const r=pickKb(v);if(r)return r}}}return null}catch(e){return null}};let sent=false,last={};const push=async(h,body,url)=>{const m=norm(h);last={...last,...m};const bkn=last['x-ima-bkn'];const cookie=last['x-ima-cookie'];const kb=pickKb(body)||pickKb(url)||pickKb(location.href)||last.kb;if(kb)last.kb=kb;if(!bkn||!cookie)return;if(sent&&(!kb||kb===last.sentKb))return;sent=true;last.sentKb=kb;try{const r=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({bkn,cookie,knowledgeBaseId:kb||null,url:String(url||location.href),body:typeof body==='string'?body.slice(0,5000):body})});const t=await r.text();alert(r.ok?'IMA 登录态/知识库御札已更新，扣子可以用了。':'御札更新失败：'+t.slice(0,300))}catch(e){sent=false;alert('没有连上本机接收结界：'+e.message)}};if(window.__codexImaHooked){alert('扣子已经在监听了。现在在 IMA 知识库里随便问一句就行。');return}window.__codexImaHooked=true;const hit=u=>String(u||'').includes('/cgi-bin/assistant/qa')||String(u||'').includes('/cgi-bin/session_logic/init_session');const oldFetch=window.fetch;window.fetch=function(input,init){try{const url=String((input&&input.url)||input||'');if(hit(url))push((init&&init.headers)||(input&&input.headers),(init&&init.body)||(input&&input.body),url)}catch(e){}return oldFetch.apply(this,arguments)};const proto=XMLHttpRequest.prototype;const oldOpen=proto.open;const oldSet=proto.setRequestHeader;const oldSend=proto.send;proto.open=function(method,url){this.__codexImaUrl=String(url||'');this.__codexImaHeaders={};return oldOpen.apply(this,arguments)};proto.setRequestHeader=function(k,v){try{this.__codexImaHeaders[String(k).toLowerCase()]=String(v)}catch(e){}return oldSet.apply(this,arguments)};proto.send=function(body){try{if(hit(this.__codexImaUrl))push(this.__codexImaHeaders,body,this.__codexImaUrl)}catch(e){}return oldSend.apply(this,arguments)}})()"""
+BOOKMARKLET = r"""javascript:(()=>{alert('御札已发动。少女祈祷中：接下来我会监听 IMA 请求；现在在目标知识库里问一句。');const endpoint='http://127.0.0.1:8787/ima-auth';const norm=h=>{const out={};if(!h)return out;if(typeof Headers!=='undefined'&&h instanceof Headers){h.forEach((v,k)=>out[k.toLowerCase()]=v);return out}if(Array.isArray(h)){for(const [k,v]of h)out[String(k).toLowerCase()]=String(v);return out}for(const k of Object.keys(h))out[k.toLowerCase()]=String(h[k]);return out};const pickKb=x=>{try{if(!x)return null;if(typeof x==='string'){let m=x.match(/knowledgeBaseId%22%3A%22(\d{8,})|knowledgeBaseId[\"'=:%]+(\d{8,})|relatedUrl[\"'=:%]+(\d{8,})|(?:knowledge_base_id|knowledgeBaseId)[^0-9]{0,20}(\d{8,})|(?:kb|wiki|wikis|knowledge)[^0-9]{0,20}(\d{8,})/i);return m&&(m[1]||m[2]||m[3]||m[4]||m[5])}if(typeof x==='object'){for(const [k,v]of Object.entries(x)){if(/knowledge.?base.?id|relatedurl/i.test(k)&&String(v).match(/^\d{8,}$/))return String(v);const r=pickKb(v);if(r)return r}}return null}catch(e){return null}};let sent=false,last={};const push=async(h,body,url)=>{const m=norm(h);last={...last,...m};const bkn=last['x-ima-bkn'];const cookie=last['x-ima-cookie'];const kb=pickKb(body)||pickKb(url)||pickKb(location.href)||last.kb;if(kb)last.kb=kb;if(!bkn||!cookie)return;if(sent&&(!kb||kb===last.sentKb))return;sent=true;last.sentKb=kb;try{const r=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json','x-ima-receiver':'1'},body:JSON.stringify({bkn,cookie,knowledgeBaseId:kb||null,url:String(url||location.href),body:typeof body==='string'?body.slice(0,5000):body})});const t=await r.text();alert(r.ok?'IMA 登录态/知识库御札已更新，扣子可以用了。':'御札更新失败：'+t.slice(0,300))}catch(e){sent=false;alert('没有连上本机接收结界：'+e.message)}};if(window.__codexImaHooked){alert('扣子已经在监听了。现在在 IMA 知识库里随便问一句就行。');return}window.__codexImaHooked=true;const hit=u=>String(u||'').includes('/cgi-bin/assistant/qa')||String(u||'').includes('/cgi-bin/session_logic/init_session');const oldFetch=window.fetch;window.fetch=function(input,init){try{const url=String((input&&input.url)||input||'');if(hit(url))push((init&&init.headers)||(input&&input.headers),(init&&init.body)||(input&&input.body),url)}catch(e){}return oldFetch.apply(this,arguments)};const proto=XMLHttpRequest.prototype;const oldOpen=proto.open;const oldSet=proto.setRequestHeader;const oldSend=proto.send;proto.open=function(method,url){this.__codexImaUrl=String(url||'');this.__codexImaHeaders={};return oldOpen.apply(this,arguments)};proto.setRequestHeader=function(k,v){try{this.__codexImaHeaders[String(k).toLowerCase()]=String(v)}catch(e){}return oldSet.apply(this,arguments)};proto.send=function(body){try{if(hit(this.__codexImaUrl))push(this.__codexImaHeaders,body,this.__codexImaUrl)}catch(e){}return oldSend.apply(this,arguments)}})()"""
 BOOKMARKLET_HREF = html.escape(BOOKMARKLET, quote=True)
 
 
@@ -87,11 +88,15 @@ def log(message: str) -> None:
 
 def json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    handler.send_response(status)
+    if status == 403:
+        # send_response also writes the receiver access log.
+        handler.send_response_only(status)
+    else:
+        handler.send_response(status)
     handler.send_header("content-type", "application/json; charset=utf-8")
     handler.send_header("access-control-allow-origin", "https://ima.qq.com")
     handler.send_header("access-control-allow-methods", "GET,POST,OPTIONS")
-    handler.send_header("access-control-allow-headers", "content-type")
+    handler.send_header("access-control-allow-headers", "content-type, x-ima-receiver")
     handler.send_header("content-length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
@@ -113,28 +118,19 @@ def restart_ima_mcp() -> str:
 
 
 def update_knowledge_base_env(knowledge_base_id: str) -> None:
-    content = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else ""
-    value = knowledge_base_id.strip()
-    if re.search(r"^IMA_KNOWLEDGE_BASE_ID=", content, re.MULTILINE):
-        content = re.sub(r"^IMA_KNOWLEDGE_BASE_ID=.*", f"IMA_KNOWLEDGE_BASE_ID={value}", content, flags=re.MULTILINE)
-    else:
-        content = content.rstrip("\n") + f"\nIMA_KNOWLEDGE_BASE_ID={value}\n"
-
-    if re.search(r"^IMA_KNOWLEDGE_BASE_IDS=", content, re.MULTILINE):
-        content = re.sub(r"^IMA_KNOWLEDGE_BASE_IDS=.*", f"IMA_KNOWLEDGE_BASE_IDS={value}", content, flags=re.MULTILINE)
-
-    ENV_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    ENV_FILE.write_text(content, encoding="utf-8")
-    ENV_FILE.chmod(0o600)
+    write_env_values(ENV_FILE, {"IMA_KNOWLEDGE_BASE_ID": knowledge_base_id},
+                     {"IMA_KNOWLEDGE_BASE_IDS": knowledge_base_id})
 
 
-def find_knowledge_base_id(value) -> str | None:
+def find_knowledge_base_id(value, *, id_field=False) -> str | None:
     if value is None:
         return None
-    if isinstance(value, (int, float)):
+    if id_field and isinstance(value, int):
         text = str(int(value))
         return text if re.fullmatch(r"\d{8,}", text) else None
     if isinstance(value, str):
+        if id_field:
+            validate_env_value(value)
         match = re.search(
             r"(?:knowledgeBaseId|knowledge_base_id|relatedUrl|kb|wiki|wikis|knowledge)[^0-9]{0,30}(\d{8,})",
             value,
@@ -142,11 +138,13 @@ def find_knowledge_base_id(value) -> str | None:
         )
         if match:
             return match.group(1)
-        return value if re.fullmatch(r"\d{8,}", value.strip()) else None
+        return value.strip() if id_field and re.fullmatch(r"\d{8,}", value.strip()) else None
     if isinstance(value, dict):
         for key, item in value.items():
+            if key in {"bkn", "cookie", "headers"}:
+                continue
             if re.search(r"knowledge.?base.?id|relatedurl", str(key), flags=re.IGNORECASE):
-                direct = find_knowledge_base_id(item)
+                direct = find_knowledge_base_id(item, id_field=True)
                 if direct:
                     return direct
             nested = find_knowledge_base_id(item)
@@ -181,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("access-control-allow-origin", "https://ima.qq.com")
         self.send_header("access-control-allow-methods", "GET,POST,OPTIONS")
-        self.send_header("access-control-allow-headers", "content-type")
+        self.send_header("access-control-allow-headers", "content-type, x-ima-receiver")
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -221,18 +219,33 @@ class Handler(BaseHTTPRequestHandler):
             json_response(self, 404, {"ok": False, "error": "not found"})
             return
 
+        if (self.headers.get_all("x-ima-receiver") != ["1"]
+                or self.headers.get_content_type() != "application/json"
+                or len(self.headers.get_all("content-type", [])) != 1
+                or self.headers.get_all("origin", []) not in ([], ["https://ima.qq.com"])):
+            json_response(self, 403, {"ok": False, "error": "forbidden"})
+            return
+
         try:
             length = int(self.headers.get("content-length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("expected a JSON object")
             bkn, cookie = extract_credentials(payload)
             if not bkn or not cookie:
                 json_response(self, 400, {"ok": False, "error": "missing x-ima-bkn or x-ima-cookie"})
                 return
-            update_env(bkn, cookie)
-            update_knowledge_base_env(FIXED_KNOWLEDGE_BASE_ID)
-            status = restart_ima_mcp()
-            log(f"updated ima auth and restarted mcp; kb={FIXED_KNOWLEDGE_BASE_ID}")
-            json_response(self, 200, {"ok": True, "status": status, "knowledgeBaseId": FIXED_KNOWLEDGE_BASE_ID})
+            kb = find_knowledge_base_id(payload)
+            with UPDATE_LOCK:
+                update_env(bkn, cookie)
+                if kb:
+                    update_knowledge_base_env(kb)
+                status = restart_ima_mcp()
+            log(f"updated ima auth and restarted mcp; kb={kb or 'unchanged'}")
+            json_response(self, 200, {"ok": True, "status": status, "knowledgeBaseId": kb,
+                                      "knowledgeBaseUpdated": kb is not None})
+        except ValueError as exc:
+            json_response(self, 400, {"ok": False, "error": str(exc)})
         except Exception as exc:
             log(f"update failed: {type(exc).__name__}: {exc}")
             json_response(self, 500, {"ok": False, "error": str(exc)})

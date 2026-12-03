@@ -45,7 +45,7 @@
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-ima-receiver': '1' },
         body: JSON.stringify({ bkn, cookie })
       });
       if (response.ok) {

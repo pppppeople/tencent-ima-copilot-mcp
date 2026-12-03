@@ -11,7 +11,7 @@ IMA Cookie 更新工具
 
 import argparse
 import os
-import re
+import tempfile
 import sys
 from pathlib import Path
 
@@ -20,22 +20,59 @@ ENV_FILE = Path(
 ).expanduser()
 
 
+def validate_env_value(value: str) -> None:
+    if "\r" in value or "\n" in value:
+        raise ValueError("env values must fit on one line")
+
+
+def write_env_values(path: Path, values: dict, append_existing: dict | None = None) -> None:
+    append_existing = append_existing or {}
+    for value in (*values.values(), *append_existing.values()):
+        validate_env_value(value)
+
+    try:
+        with path.open(encoding="utf-8", newline="") as source:
+            lines = source.readlines()
+    except FileNotFoundError:
+        lines = []
+
+    missing = dict(values)
+    for index, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        key, separator, old = body.partition("=")
+        if not separator:
+            continue
+        if key in values:
+            new = values[key]
+            missing.pop(key, None)
+        elif key in append_existing:
+            item = append_existing[key]
+            if item in (part.strip() for part in old.split(",")):
+                continue
+            new = old + ("," if old else "") + item
+        else:
+            continue
+        lines[index] = key + "=" + new + line[len(body):]
+    if missing and lines and not lines[-1].endswith(("\r", "\n")):
+        lines.append("\n")
+    lines.extend(f"{key}={value}\n" for key, value in missing.items())
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                       dir=path.parent, delete=False)
+    try:
+        with temp:
+            os.fchmod(temp.fileno(), 0o600)
+            temp.writelines(lines)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
 def update_env(bkn: str, cookie: str) -> None:
-    content = ENV_FILE.read_text(encoding="utf-8") if ENV_FILE.exists() else ""
-
-    if re.search(r"^IMA_X_IMA_BKN=", content, re.MULTILINE):
-        content = re.sub(r"^IMA_X_IMA_BKN=.*", f"IMA_X_IMA_BKN={bkn}", content, flags=re.MULTILINE)
-    else:
-        content = content.rstrip("\n") + f"\nIMA_X_IMA_BKN={bkn}\n"
-
-    if re.search(r"^IMA_X_IMA_COOKIE=", content, re.MULTILINE):
-        content = re.sub(r"^IMA_X_IMA_COOKIE=.*", f"IMA_X_IMA_COOKIE={cookie}", content, flags=re.MULTILINE)
-    else:
-        content = content.rstrip("\n") + f"\nIMA_X_IMA_COOKIE={cookie}\n"
-
-    ENV_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    ENV_FILE.write_text(content, encoding="utf-8")
-    ENV_FILE.chmod(0o600)
+    write_env_values(ENV_FILE, {"IMA_X_IMA_BKN": bkn, "IMA_X_IMA_COOKIE": cookie})
     print(f"已更新 {ENV_FILE}")
 
 
