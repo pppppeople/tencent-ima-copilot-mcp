@@ -4,6 +4,17 @@
 
   const endpoint = 'http://127.0.0.1:8787/ima-auth';
   let sentKey = '';
+  const inFlight = new Set();
+
+  async function credentialKey(bkn, cookie) {
+    const bytes = new TextEncoder().encode(JSON.stringify([bkn, cookie]));
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  function shouldSend(key, lastSuccess, pending) {
+    return key !== lastSuccess && !pending.has(key);
+  }
 
   function normalizeHeaders(headers) {
     const out = {};
@@ -38,10 +49,15 @@
     const cookie = normalized['x-ima-cookie'];
     if (!bkn || !cookie) return;
 
-    const key = `${bkn}:${cookie.slice(0, 32)}:${cookie.slice(-32)}`;
-    if (key === sentKey) return;
-    sentKey = key;
-
+    let key;
+    try {
+      key = await credentialKey(bkn, cookie);
+    } catch (error) {
+      console.warn('[Kouzi IMA] credential digest failed', error);
+      return;
+    }
+    if (!shouldSend(key, sentKey, inFlight)) return;
+    inFlight.add(key);
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
@@ -49,13 +65,15 @@
         body: JSON.stringify({ bkn, cookie })
       });
       if (response.ok) {
+        sentKey = key;
         console.info('[Kouzi IMA] auth updated');
       } else {
-        console.warn('[Kouzi IMA] auth update failed', await response.text());
+        console.warn('[Kouzi IMA] auth update failed', response.status);
       }
     } catch (error) {
       console.warn('[Kouzi IMA] receiver unavailable', error);
-      sentKey = '';
+    } finally {
+      inFlight.delete(key);
     }
   }
 

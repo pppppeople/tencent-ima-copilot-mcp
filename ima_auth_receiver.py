@@ -14,6 +14,7 @@ import html
 import os
 import re
 import subprocess
+from time import monotonic
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +25,8 @@ from update_cookie import ENV_FILE, parse_headers_block, update_env, validate_en
 
 HOST = "127.0.0.1"
 PORT = 8787
+MAX_BODY_BYTES = 64 * 1024
+READ_TIMEOUT = 10
 LABEL = "com.pp.ima-copilot-mcp"
 PROJECT_DIR = Path(__file__).parent
 RUNTIME_DIR = Path(os.environ.get("IMA_RUNTIME_DIR", Path.home() / ".claude/ima")).expanduser()
@@ -170,6 +173,7 @@ def extract_credentials(payload: dict) -> tuple[str | None, str | None]:
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = READ_TIMEOUT  # StreamRequestHandler sets the socket timeout during setup.
     server_version = "CodexImaAuthReceiver/1.0"
 
     def log_message(self, format: str, *args: object) -> None:
@@ -227,8 +231,33 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            length = int(self.headers.get("content-length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            lengths = self.headers.get_all("content-length", [])
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+                raise ValueError("invalid Content-Length")
+            length = int(lengths[0])
+            if length == 0:
+                raise ValueError("empty request body")
+            if length > MAX_BODY_BYTES:
+                json_response(self, 413, {"ok": False, "error": "request body too large"})
+                return
+
+            body = bytearray()
+            deadline = monotonic() + self.timeout
+            try:
+                while len(body) < length:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    self.connection.settimeout(remaining)
+                    chunk = self.rfile.read1(length - len(body))
+                    if not chunk:
+                        raise ValueError("incomplete request body")
+                    body.extend(chunk)
+            except TimeoutError:
+                self.close_connection = True
+                json_response(self, 408, {"ok": False, "error": "request body timed out"})
+                return
+            payload = json.loads(body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("expected a JSON object")
             bkn, cookie = extract_credentials(payload)

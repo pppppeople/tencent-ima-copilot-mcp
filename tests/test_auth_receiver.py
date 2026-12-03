@@ -31,20 +31,26 @@ def restart(monkeypatch):
     return stub
 
 
-def post(payload, headers):
+def make_handler(headers):
     handler = object.__new__(receiver.Handler)
     handler.path = "/ima-auth"
     handler.headers = Message()
     for key, value in headers.items():
         handler.headers[key] = value
-    body = json.dumps(payload).encode()
-    handler.headers["Content-Length"] = str(len(body))
-    handler.rfile = io.BytesIO(body)
+    handler.connection = Mock()
+    handler.rfile = Mock()
     handler.wfile = io.BytesIO()
     handler.send_response = Mock()
     handler.send_response_only = handler.send_response
     handler.send_header = Mock()
     handler.end_headers = Mock()
+    return handler
+
+
+def post(payload, headers):
+    body = json.dumps(payload).encode()
+    handler = make_handler({**headers, "Content-Length": str(len(body))})
+    handler.rfile = io.BytesIO(body)
     handler.do_POST()
     return handler.send_response.call_args.args[0], json.loads(handler.wfile.getvalue())
 
@@ -100,3 +106,28 @@ def test_literal_and_atomic_updates(env_file):
         with pytest.raises(ValueError):
             update_cookie.update_env("changed", cookie + newline)
         assert env_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(("length", "status"), [
+    (None, 400), ("abc", 400), ("-1", 400), ("0", 400), ("65537", 413),
+])
+def test_reject_length_before_read(length, status, env_file, restart):
+    handler = make_handler(HEADERS)
+    if length is not None:
+        handler.headers["Content-Length"] = length
+    handler.do_POST()
+    handler.send_response.assert_called_once_with(status)
+    assert not handler.rfile.mock_calls
+    assert env_file.read_bytes() == INITIAL
+    restart.assert_not_called()
+
+
+def test_body_timeout(env_file, restart):
+    handler = make_handler({**HEADERS, "Content-Length": "100"})
+    handler.rfile.read1.side_effect = [b"{", TimeoutError()]
+    handler.do_POST()
+    handler.send_response.assert_called_once_with(408)
+    assert handler.close_connection
+    assert 0 < handler.connection.settimeout.call_args.args[0] <= receiver.READ_TIMEOUT
+    assert env_file.read_bytes() == INITIAL
+    restart.assert_not_called()
