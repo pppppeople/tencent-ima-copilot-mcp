@@ -343,7 +343,7 @@ ima-query "总结知识库内容" --kb kb-example --answer-only
 # 也可使用 python query_ima.py "总结知识库内容" --answer-only
 ```
 
-`--answer-only` 适用于单次问答，可搭配 `--kb` 和 `--timeout`。此模式与 `--references-first`、`--compare-kbs`、`--save-md` 及配置检查、服务检查、知识库列表选项互斥。默认问答继续输出原有 JSON。
+`--answer-only` 适用于单次问答，可搭配 `--kb` 和 `--timeout`。此模式与 `--references-first`、`--references-only`、`--compare-kbs`、`--save-md` 及配置检查、服务检查、知识库列表选项互斥。默认问答继续输出原有 JSON。
 
 | 结果 | stdout | stderr | 退出码 |
 | --- | --- | --- | --- |
@@ -354,6 +354,17 @@ ima-query "总结知识库内容" --kb kb-example --answer-only
 | 命令行参数无效 | 空 | 用法和参数错误 | `2` |
 
 正文输出省略 JSON 信封、状态字段、单独的参考资料块和结构化 `references`。回答正文内原有的引用标记随正文保留。
+
+#### CLI 纯引用输出
+
+```bash
+ima-query "总结知识库内容" --kb kb-example --references-only
+# 也可使用 python query_ima.py "总结知识库内容" --references-only
+```
+
+JSON 保留 `status`、`truncated`、`reference_count`、`reference_status` 等状态字段，省略 `answer` 和预览字段 `output_limited`。引用沿用 `--references-first` 的结构、去重和顺序，空列表明确标记 `reference_status: "absent"`、`reference_count: 0`。退出码仍取决于问答结果，有无引用不改变退出码。
+
+此模式适用于单次问答，可搭配 `--kb`、`--timeout` 或从标准输入读取问题。与 `--answer-only`、`--references-first`、`--save-md`、`--compare-kbs`、`--check-config`、`--check-server`、`--doctor` 或 `--list-kbs` 同用时以退出码 `2` 拒绝。MCP 工具不支持纯引用模式，CLI 使用现有的 `references_first` 获取结构化引用。
 
 #### CLI 多知识库对照查询
 

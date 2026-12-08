@@ -249,6 +249,16 @@ def _query_payload(
     return payload
 
 
+def _references_only(payload: dict[str, Any]) -> dict[str, Any]:
+    payload.pop("answer")
+    payload.pop("output_limited", None)
+    references = payload["references"] or []
+    payload["references"] = references
+    payload["reference_count"] = len(references)
+    payload["reference_status"] = "present" if references else "absent"
+    return payload
+
+
 async def query(
     question: str,
     knowledge_base_id: str | None = None,
@@ -412,6 +422,12 @@ def main() -> None:
         help="Return full references and a short answer preview",
     )
     checks.add_argument(
+        "--references-only",
+        action="store_true",
+        help="Print JSON with references and status only for a single query "
+             "(incompatible with --compare-kbs and --save-md)",
+    )
+    checks.add_argument(
         "--check-config",
         action="store_true",
         help="Check local configuration without HTTP requests",
@@ -435,6 +451,8 @@ def main() -> None:
 
     if args.answer_only and (args.compare_kbs is not None or args.save_md is not None):
         parser.error("--answer-only 不能和 --compare-kbs 或 --save-md 一起使用")
+    if args.references_only and (args.compare_kbs is not None or args.save_md is not None):
+        parser.error("--references-only 不能和 --compare-kbs 或 --save-md 一起使用")
 
     if args.list_kbs or args.check_config or args.check_server or args.doctor:
         if args.compare_kbs is not None or args.timeout is not None:
@@ -481,7 +499,7 @@ def main() -> None:
             parser.error("标准输入为空，请提供一条问题")
 
     try:
-        output_mode = "references_first" if args.references_first else "full"
+        output_mode = "references_first" if args.references_first or args.references_only else "full"
         if args.compare_kbs is not None:
             payload = asyncio.run(
                 compare_kbs(
@@ -520,6 +538,8 @@ def main() -> None:
                 sys.exit(2)
             print(payload["answer"])
             sys.exit(0)
+        if args.references_only:
+            payload = _references_only(payload)
         print(json.dumps(payload, ensure_ascii=False))
         if args.save_md is not None:
             try:
@@ -532,6 +552,10 @@ def main() -> None:
         if args.answer_only:
             detail = str(exc) or type(exc).__name__
             print(f"问答调用异常：{detail}", file=sys.stderr)
+            sys.exit(1)
+        if args.references_only:
+            payload = _query_payload(args.question, structured={"error": str(exc)})
+            print(json.dumps(_references_only(payload), ensure_ascii=False))
             sys.exit(1)
         print(
             json.dumps(

@@ -283,7 +283,65 @@ def test_cli_answer_only_suppresses_incomplete_body(
     assert "第一行" not in captured.err
 
 
-@pytest.mark.parametrize("mode", [[], ["--answer-only"]], ids=["json", "text"])
+@pytest.mark.parametrize(
+    "status, source_ids, expected_ids, exit_code",
+    [
+        ("complete", ("first", "second", "first"), ["first", "second"], 0),
+        ("complete", (), [], 0),
+        ("partial", (), [], 2),
+        ("failed", ("first",), ["first"], 2),
+    ],
+)
+def test_cli_references_only_matches_references_first(
+    offline_server, monkeypatch, capsys, status, source_ids, expected_ids, exit_code,
+):
+    parsed = answer(status, source_ids=source_ids, with_text=status != "failed")
+    ask = AsyncMock(return_value=parsed)
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
+
+    def run_cli(mode):
+        monkeypatch.setattr(sys, "argv", ["ima-query", "测试问题", mode])
+        with pytest.raises(SystemExit) as exited:
+            query_ima.main()
+        assert exited.value.code == exit_code
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        return json.loads(captured.out)
+
+    preview = run_cli("--references-first")
+    sources = run_cli("--references-only")
+    assert sources == {
+        key: value for key, value in preview.items() if key not in ("answer", "output_limited")
+    }
+    assert [ref["source_id"] for ref in sources["references"]] == expected_ids
+    assert [ref["order"] for ref in sources["references"]] == list(range(1, len(expected_ids) + 1))
+    assert sources["reference_count"] == len(expected_ids)
+    assert sources["reference_status"] == ("present" if expected_ids else "absent")
+    assert sources["status"] == status
+    assert sources["truncated"] is (status == "partial")
+
+
+@pytest.mark.parametrize("conflict", [
+    ["--answer-only"], ["--references-first"], ["--save-md", "answer.md"],
+    ["--compare-kbs", "test-kb"], ["--check-config"], ["--check-server"],
+    ["--doctor"], ["--list-kbs"],
+])
+def test_cli_references_only_rejects_conflicting_flags(monkeypatch, capsys, conflict):
+    monkeypatch.setattr(sys, "argv", ["ima-query", "测试问题", "--references-only", *conflict])
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--references-only" in captured.err
+    assert conflict[0] in captured.err
+
+
+@pytest.mark.parametrize(
+    "mode", [[], ["--answer-only"], ["--references-only"]], ids=["json", "text", "references"],
+)
 def test_cli_transport_exception_preserves_exit_code(offline_server, monkeypatch, capsys, mode):
     def fail_transport(url):
         raise ConnectionError("模拟连接失败")
@@ -296,9 +354,19 @@ def test_cli_transport_exception_preserves_exit_code(offline_server, monkeypatch
 
     assert exited.value.code == 1
     captured = capsys.readouterr()
-    if mode:
+    if mode == ["--answer-only"]:
         assert captured.out == ""
         assert "模拟连接失败" in captured.err
+    elif mode == ["--references-only"]:
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["error"] == "模拟连接失败"
+        assert payload["status"] == "failed"
+        assert payload["truncated"] is False
+        assert payload["reference_status"] == "absent"
+        assert payload["reference_count"] == 0
+        assert payload["references"] == []
+        assert "answer" not in payload
     else:
         assert captured.err == ""
         assert json.loads(captured.out) == {
