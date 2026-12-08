@@ -248,6 +248,19 @@ IMA_MCP_URL=http://127.0.0.1:8082/mcp ima-query --check-server
 地址错误、连接失败、超时或缺少工具时，退出码为 `1`，`error` 给出原因。
 `--check-server` 单独使用。需要检查本地认证字段和知识库 ID 时，运行 `--check-config`。
 
+### 统一诊断
+
+```bash
+python query_ima.py --doctor
+ima-query --doctor --kb handbook
+```
+
+`--doctor` 依次运行本地配置和 MCP 回环连通性检查，两项均会执行。可用 `--kb` 检查指定知识库 ID 或别名。
+该选项与 `--check-config`、`--check-server` 互斥，无需传入问题。
+标准输出为一份 JSON，`check_config.ok` 和 `check_server.ok` 分别表示各项结果，顶层 `ok` 为综合结论。
+两项均通过时退出码为 `0`，任一项失败时沿用单项检查的退出码 `1`。
+配置检查沿用只读校验，汇总仅包含状态。MCP 探测只初始化本地会话并列出工具，无法验证上游登录态或问答能力。
+
 ### 1. `ask`
 
 向腾讯 IMA 知识库询问任何问题

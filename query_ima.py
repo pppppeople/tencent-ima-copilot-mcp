@@ -186,6 +186,19 @@ async def check_server(url: str) -> dict[str, Any]:
     return result
 
 
+def _run_server_check() -> dict[str, Any]:
+    try:
+        return asyncio.run(
+            asyncio.wait_for(check_server(MCP_URL), timeout=SERVER_CHECK_TIMEOUT)
+        )
+    except asyncio.TimeoutError:
+        return {
+            "ok": False,
+            "check_server": True,
+            "error": "MCP 本地连通性探测超时",
+        }
+
+
 def content_to_text(result: Any, *, answer_only: bool = False) -> str:
     content = getattr(result, "content", []) or []
     if answer_only:
@@ -409,6 +422,11 @@ def main() -> None:
         help="Check loopback MCP connection and tool list",
     )
     checks.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Summarize both checks in JSON (exclusive with --check-config and --check-server)",
+    )
+    checks.add_argument(
         "--list-kbs",
         action="store_true",
         help="List locally configured knowledge bases without HTTP requests",
@@ -418,7 +436,7 @@ def main() -> None:
     if args.answer_only and (args.compare_kbs is not None or args.save_md is not None):
         parser.error("--answer-only 不能和 --compare-kbs 或 --save-md 一起使用")
 
-    if args.list_kbs or args.check_config or args.check_server:
+    if args.list_kbs or args.check_config or args.check_server or args.doctor:
         if args.compare_kbs is not None or args.timeout is not None:
             parser.error("--compare-kbs 和 --timeout 仅用于问答")
         if args.save_md is not None:
@@ -435,27 +453,28 @@ def main() -> None:
         payload = _configured_kbs(values)
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0)
-    if args.check_config:
-        payload = check_config(args.kb)
-        print(json.dumps(payload, ensure_ascii=False))
-        sys.exit(0 if payload["ok"] else 1)
-    if args.check_server:
-        if args.question is not None or args.kb is not None:
-            parser.error("--check-server 不能和 question 或 --kb 一起使用")
-        try:
-            payload = asyncio.run(
-                asyncio.wait_for(check_server(MCP_URL), timeout=SERVER_CHECK_TIMEOUT)
-            )
-        except asyncio.TimeoutError:
+    if args.check_config or args.check_server or args.doctor:
+        if args.doctor:
+            if args.question is not None:
+                parser.error("--doctor 不能和 question 一起使用")
+            config_ok = check_config(args.kb)["ok"]
+            server_ok = _run_server_check()["ok"]
+            ok = config_ok and server_ok
             payload = {
-                "ok": False,
-                "check_server": True,
-                "error": "MCP 本地连通性探测超时",
+                "ok": ok,
+                "check_config": {"ok": config_ok},
+                "check_server": {"ok": server_ok},
             }
+        elif args.check_config:
+            payload = check_config(args.kb)
+        else:
+            if args.question is not None or args.kb is not None:
+                parser.error("--check-server 不能和 question 或 --kb 一起使用")
+            payload = _run_server_check()
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0 if payload["ok"] else 1)
     if args.question is None:
-        parser.error("必须提供 question，或使用 --list-kbs、--check-config 或 --check-server")
+        parser.error("必须提供 question，或使用 --list-kbs、--check-config、--check-server 或 --doctor")
     if args.question == "-":
         args.question = sys.stdin.read()
         if not args.question.strip():
