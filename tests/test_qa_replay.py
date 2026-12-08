@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import json
 import os
+import re
 import socket
 import sys
 from collections import deque
@@ -210,15 +211,51 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
     server = importlib.import_module("ima_server_simple")
     monkeypatch.setattr(server, "config_manager", offline_environment)
     monkeypatch.setattr(server, "ima_client", None)
+    monkeypatch.setattr(query_ima, "mcp_transport", lambda url: server.mcp)
+    answers = []
+    mcp_results = []
+    format_answer = server._answer_tool_result
+    call_tool = Client.call_tool
+
+    def capture_answer(result, *args, **kwargs):
+        answers.append(result)
+        return format_answer(result, *args, **kwargs)
+
+    async def capture_mcp_result(client, *args, **kwargs):
+        result = await call_tool(client, *args, **kwargs)
+        mcp_results.append(result)
+        return result
+
+    monkeypatch.setattr(server, "_answer_tool_result", capture_answer)
+    monkeypatch.setattr(Client, "call_tool", capture_mcp_result)
+    logs = []
+    sink = logger.add(logs.append, level="DEBUG", format="{message} {extra}")
     try:
-        async with Client(server.mcp) as client:
-            result = await client.call_tool(
-                "ask", {"question": question}, raise_on_error=False
-            )
+        payload = await query_ima.query(question)
+        (answer,) = answers
+        (result,) = mcp_results
+        request_id = answer.request_id
+        assert re.fullmatch(r"[0-9a-f]{24}", request_id)
+        assert payload["request_id"] == request_id
+
+        phases = {
+            "🔄 开始刷新 Token": 1,
+            "发送问题": 3,
+            "SSE 处理完成": 3,
+            "Code=3 等待重试": 2,
+            "问答耗时与重试统计": 1,
+        }
+        for message, count in phases.items():
+            records = [log for log in logs if log.record["message"] == message]
+            assert len(records) == count
+            assert {record.record["extra"]["request_id"] for record in records} == {request_id}
+        for private_value in (question, "replay-refresh", "replay-access", "replay-bkn"):
+            assert private_value not in request_id
 
         assert not result.is_error
         assert result.structured_content == {
             "ok": True,
+            "request_id": request_id,
             "status": "complete",
             "truncated": False,
             "error_category": None,
@@ -265,11 +302,13 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
         for number, (_, request) in enumerate(requests[2::2], 1):
             assert request["json"]["session_id"] == f"replay-session-{number}"
             assert request["json"]["question"] == question
+            assert "request_id" not in request["json"]
         for _, request in requests[1:]:
             assert "IMA-TOKEN=replay-access" in request["headers"]["x-ima-cookie"]
             assert request["headers"]["x-ima-bkn"] == "replay-bkn"
         assert all(response.closed for _, response in steps)
     finally:
+        logger.remove(sink)
         if server.ima_client is not None:
             await server.ima_client.close()
 
@@ -367,9 +406,17 @@ def test_compare_cli_matches_single_results(capsys, compare_replay, mode):
     assert events == [(step, kb_id) for kb_id in kb_ids for step in ("init", "qa")]
     results = payload["results"]
     assert [result["knowledge_base_id"] for result in results] == kb_ids
+    request_ids = [result["request_id"] for result in results]
+    assert all(re.fullmatch(r"[0-9a-f]{24}", request_id) for request_id in request_ids)
+    assert len(set(request_ids)) == len(kb_ids)
     for result, kb_id in zip(results, kb_ids):
         single_code, single_output = run(capsys, "--kb", kb_id, *mode)
-        assert result == {"knowledge_base_id": kb_id, **json.loads(single_output.out)}
+        single_result = json.loads(single_output.out)
+        assert re.fullmatch(r"[0-9a-f]{24}", single_result["request_id"])
+        assert single_result["request_id"] not in request_ids
+        assert result == {
+            "knowledge_base_id": kb_id, **single_result, "request_id": result["request_id"],
+        }
         if kb_id == "kb-fail":
             assert single_code == 2 and result["status"] == "failed"
             assert result["error_category"] == "api" and "17" in result["error"]
@@ -419,6 +466,7 @@ def test_compare_cli_continues_after_mcp_connection_error(monkeypatch, capsys, c
     assert results[1]["error"] == "synthetic MCP disconnect"
     assert results[1]["error_category"] == "network"
     assert results[1]["error_stage"] is None
+    assert results[1]["request_id"] is None
     assert results[1]["answer"] == "" and results[1]["references"] == []
     assert events == [("init", "kb-a"), ("qa", "kb-a"), ("init", "kb-b"), ("qa", "kb-b")]
 
@@ -527,6 +575,7 @@ async def test_query_error_stage_replay(
         (stats_file,) = list((tmp_path / "query-stats").glob("sse_*.log"))
         stats = stats_file.read_text()
         assert json.loads(stats)["response_bytes"] > 0
+        assert json.loads(stats)["request_id"] == result.request_id
         combined_logs += stats
     for private_value in (question, answer, "replay-refresh", "replay-access", "replay-bkn"):
         assert private_value not in combined_logs

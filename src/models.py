@@ -187,6 +187,7 @@ ErrorStage = Literal["queue", "auth_refresh", "init", "stream", "parse", "retry"
 class AnswerResult(BaseModel):
     """一次问答的终态；部分回答不可作为完整成功交付。"""
     status: Literal["complete", "partial", "failed"]
+    request_id: Optional[str] = None
     messages: List[IMAMessage] = Field(default_factory=list)
     references: List[AnswerReference] = Field(default_factory=list)
     truncated: bool = False

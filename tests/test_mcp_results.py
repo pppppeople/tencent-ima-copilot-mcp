@@ -213,6 +213,7 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, mode, se
 
     expected = {
         "ok": True, "question": "test", "answer": "第一行\n\n第二行。",
+        "request_id": parsed.request_id,
         "status": "complete", "truncated": False, "error_category": None,
         "error_stage": None,
         "retryable": False, "recovery_action": None, "suggested_action": None,
@@ -302,6 +303,7 @@ def test_cli_transport_exception_preserves_exit_code(offline_server, monkeypatch
         assert captured.err == ""
         assert json.loads(captured.out) == {
             "ok": False, "question": "测试问题", "answer": "",
+            "request_id": None,
             "error_stage": None, "error": "模拟连接失败",
         }
 
@@ -456,6 +458,7 @@ async def test_mcp_protocol_preserves_completeness_and_text(
     assert result.is_error is (status != "complete")
     assert result.structured_content == {
         "ok": status == "complete", "status": status, "truncated": status == "partial",
+        "request_id": parsed.request_id,
         "error_category": category, "error_stage": parsed.error_stage, "error": parsed.error,
         "retryable": False,
         "recovery_action": {"complete": None, "partial": "review_partial", "failed": "inspect_response"}[status],
@@ -638,6 +641,7 @@ async def test_mcp_ask_queue_rejects_overflow_and_reuses_capacity(
             "ok": False, "status": "failed", "error_category": "busy", "error_stage": "queue",
             "truncated": False, "retryable": True, "recovery_action": "retry_later",
         }
+        request_ids = set()
         async with Client(offline_server.mcp, timeout=2) as client:
             for tool, params in (
                 ("ask", {"question": "overflow"}),
@@ -646,6 +650,8 @@ async def test_mcp_ask_queue_rejects_overflow_and_reuses_capacity(
                 result = await client.call_tool(tool, params, raise_on_error=False)
                 assert result.is_error
                 assert {key: result.structured_content[key] for key in expected} == expected
+                request_ids.add(result.structured_content["request_id"])
+        assert None not in request_ids and len(request_ids) == 2
         assert acquire_spy.await_count == 2
         init.assert_awaited_once()
 
@@ -703,6 +709,8 @@ async def test_zero_ask_queue_limit_still_allows_configured_concurrency(offline_
         results = await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
 
     assert [result.status for result in results] == ["complete", "complete"]
+    request_ids = {overflow.request_id, *(result.request_id for result in results)}
+    assert None not in request_ids and len(request_ids) == 3
 
 
 @pytest.mark.parametrize("tool, params", [

@@ -216,6 +216,7 @@ def _query_payload(
     )
     payload = {
         "ok": ok, "question": question, "answer": answer,
+        "request_id": structured.get("request_id"),
         "status": status, "truncated": bool(structured.get("truncated", False)),
         "error_category": structured.get("error_category"),
         "error_stage": structured.get("error_stage"),
@@ -519,6 +520,7 @@ def main() -> None:
                     "ok": False,
                     "question": args.question,
                     "answer": "",
+                    "request_id": None,
                     "error_stage": None,
                     "error": str(exc),
                 },

@@ -355,7 +355,7 @@ python query_ima.py "总结处理流程" --timeout 30 --compare-kbs kb-a kb-b
 沿用服务端的并发配额和 CLI 的 180 秒客户端等待上限。
 
 JSON 顶层包含 `ok`、`question` 和按查询顺序排列的 `results`。每项由 `knowledge_base_id`
-和原有单问答 JSON 字段组成，包括各自的 `status`、`answer`、`references` 及适用的错误信息。
+和单问答 JSON 字段组成，包括各自的 `request_id`、`status`、`answer`、`references` 及适用的错误信息。
 如果某个知识库失败或 MCP 调用异常，CLI 记录该项并继续查询后续知识库。所有结果完整时
 `ok=true`、退出码为 `0`；有任一部分回答或失败时 `ok=false`、退出码为 `2`。
 `tests/test_qa_replay.py` 使用假凭证、HTTP 回放和模拟时钟验证对照输出、单库失败隔离与超时预算。
@@ -372,6 +372,16 @@ python query_ima.py "总结处理流程" --save-md ./处理流程.md
 Markdown 包含问题、状态、CLI 收到的回答及结构化引用来源（如有）。使用 `--references-first` 时，导出沿用 CLI 收到的文本，长度受限时注明仅含预览。使用 `--compare-kbs` 时按查询顺序分库呈现，有正文的结果与各库状态保存在同一文件。
 
 部分回答在文件开头标记「截断」及错误类别，仍沿用退出码 `2`。失败时无正文可保存，单次问答或整组对照均无可保存正文时跳过写入，已有文件保持原样，并沿用查询退出码。导出写入失败时在标准错误报告，退出码为 `1`。
+
+#### 查询请求 ID
+
+每次问答生成一个随机的 24 位小写十六进制 `request_id`，内部重试沿用同一 ID。
+`AnswerResult`、MCP `structuredContent` 和 CLI 问答 JSON 使用同一个值。对照查询为每个知识库
+单独生成 ID。CLI 从未提供该字段的响应读取结果，或在拿到 MCP 结果前发生错误时，输出 `request_id: null`。
+
+在服务日志和已启用的 SSE 传输统计中搜索该 ID，可关联同一次问答的会话初始化、流处理、
+重试和终态记录。直接调用流式 `ask_question()` 时，日志也使用同一个 ID 关联该次问答和会话重建后的重试。
+ID 的生成与问题、回答和凭证无关。
 
 #### 查询阶段耗时与重试次数
 

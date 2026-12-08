@@ -18,7 +18,7 @@ from loguru import logger
 from pydantic import Field
 
 from src.config import config_manager, configured_knowledge_bases, get_config, get_app_config
-from src.ima_client import MAX_ASK_TIMEOUT, IMAAPIClient
+from src.ima_client import MAX_ASK_TIMEOUT, IMAAPIClient, current_query_request_id, query_logging
 from src.models import AnswerResult
 
 AskTimeout = Annotated[float, Field(gt=0, le=MAX_ASK_TIMEOUT, strict=True)]
@@ -129,6 +129,7 @@ def _answer_tool_result(
 ) -> AnswerToolResult:
     structured_content = {
         "ok": result.status == "complete",
+        "request_id": result.request_id,
         "status": result.status,
         "truncated": result.truncated,
         "error_category": result.error_category,
@@ -163,7 +164,11 @@ def _answer_tool_result(
 
 
 def _failed_answer(error: str, category: str, output_mode: AnswerOutputMode) -> AnswerToolResult:
-    result = AnswerResult(status="failed", error=error, error_category=category)
+    logger.warning("MCP 问答失败", error_category=category)
+    result = AnswerResult(
+        status="failed", error=error, error_category=category,
+        request_id=current_query_request_id(),
+    )
     return _answer_tool_result(result, error, output_mode)
 
 
@@ -253,14 +258,7 @@ async def ask(
     Returns:
         IMA 知识库的回答
     """
-    global ima_client
-    
-    # 生成请求ID用于日志追踪
-    import uuid
-    request_id = str(uuid.uuid4())[:8]
-    
-    # 绑定上下文
-    with logger.contextualize(request_id=request_id):
+    with query_logging():
         # 确保客户端已初始化
         if not await ensure_client_ready():
             return _failed_answer("IMA 客户端初始化失败，请检查配置", "configuration", output_mode)
@@ -296,10 +294,7 @@ async def ask_with_kb(
     Returns:
         IMA 知识库的回答
     """
-    import uuid
-
-    request_id = str(uuid.uuid4())[:8]
-    with logger.contextualize(request_id=request_id):
+    with query_logging():
         if not await ensure_client_ready():
             return _failed_answer("IMA 客户端初始化失败，请检查配置", "configuration", output_mode)
 

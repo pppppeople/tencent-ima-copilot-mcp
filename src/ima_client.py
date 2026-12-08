@@ -10,12 +10,12 @@ import re
 import secrets
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional
 from urllib.parse import unquote
 
 import aiohttp
@@ -83,6 +83,23 @@ class _QueryStage:
 
 # Deadline tasks share their own query's stage holder with the caller.
 _query_stage: ContextVar[Optional[_QueryStage]] = ContextVar("_query_stage", default=None)
+_query_request_id: ContextVar[Optional[str]] = ContextVar("_query_request_id", default=None)
+
+
+def current_query_request_id() -> Optional[str]:
+    return _query_request_id.get()
+
+
+@contextmanager
+def query_logging(request_id: Optional[str] = None) -> Iterator[str]:
+    """Associate query logs and SSE statistics with one opaque ID."""
+    request_id = request_id or secrets.token_hex(12)
+    token = _query_request_id.set(request_id)
+    try:
+        with logger.contextualize(request_id=request_id):
+            yield request_id
+    finally:
+        _query_request_id.reset(token)
 
 
 def _enter_stage(stage: ErrorStage) -> None:
@@ -180,6 +197,7 @@ class IMAAPIClient:
         metadata = {
             "timestamp": datetime.now().isoformat(),
             "trace_id": trace_id,
+            "request_id": current_query_request_id(),
             "attempt": attempt_index + 1,
             "message_count": message_count,
             "parsed_message_count": parsed_message_count,
@@ -974,6 +992,24 @@ class IMAAPIClient:
         self, question: str, session_id: Optional[str] = None
     ) -> AsyncGenerator[IMAMessage, None]:
         """流式问答，显式复用的会话可以在无回答时重建一次。"""
+        request_id = secrets.token_hex(12)
+        stream = self._ask_question_with_session_reuse(question, session_id)
+        try:
+            while True:
+                # Restore the caller's context before yielding to its code.
+                with query_logging(request_id):
+                    try:
+                        message = await stream.__anext__()
+                    except StopAsyncIteration:
+                        return
+                yield message
+        finally:
+            with query_logging(request_id):
+                await stream.aclose()
+
+    async def _ask_question_with_session_reuse(
+        self, question: str, session_id: Optional[str],
+    ) -> AsyncGenerator[IMAMessage, None]:
         reuse = None
         if session_id:
             reuse = self._active_session_reuses.setdefault(session_id, _SessionReuse())
@@ -1010,6 +1046,7 @@ class IMAAPIClient:
 
             if not pending or reuse is None:
                 return
+            logger.info("IMA 会话已失效，等待重建后重试")
             # 同一旧会话上已经发出的请求可能在重建结束后才收到失效信号。
             if reuse.rebuild is None:
                 reuse.rebuild = asyncio.create_task(self.init_session())
@@ -1210,10 +1247,19 @@ class IMAAPIClient:
         knowledge_base_id: Optional[str] = None,
     ) -> AnswerResult:
         """返回完整/部分/失败终态；仅在未收到回答的瞬态故障上重试。"""
+        with query_logging(current_query_request_id()) as request_id:
+            result = await self._ask_question_complete(question, timeout, knowledge_base_id)
+            result.request_id = request_id
+            return result
+
+    async def _ask_question_complete(
+        self, question: str, timeout: Optional[float], knowledge_base_id: Optional[str],
+    ) -> AnswerResult:
         timeout = MAX_ASK_TIMEOUT if timeout is None else timeout
         if isinstance(timeout, bool) or not 0 < timeout <= MAX_ASK_TIMEOUT:
             raise ValueError(f"timeout 必须大于 0 且不超过 {MAX_ASK_TIMEOUT} 秒")
         if self._admitted_asks >= self._ask_admission_limit:
+            logger.warning("问答队列已满", error_category="busy", error_stage="queue")
             return AnswerResult(
                 status="failed", error_category="busy", error_stage="queue",
                 error="问答队列已满，请稍后重试。",
@@ -1376,6 +1422,7 @@ class IMAAPIClient:
                     if code3_retry_used >= 2:
                         return finalize(result)
                     delay = min(4.0 * (2 ** code3_retry_used), 16.0) + random.uniform(0.2, 0.8)
+                    logger.info("Code=3 等待重试", attempt=code3_retry_used + 1)
                     await retry_wait(delay)
                 stage.value = "retry"
                 raise ValueError("Code=3 重试耗尽")

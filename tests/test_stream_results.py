@@ -11,7 +11,7 @@ import pytest
 from loguru import logger
 from tenacity import wait_none
 
-from src.ima_client import AuthenticationError, IMAAPIClient, StreamParseError
+from src.ima_client import AuthenticationError, IMAAPIClient, StreamParseError, current_query_request_id
 from src.models import IMAConfig, KnowledgeBaseMessage, MessageType, TextMessage
 
 
@@ -143,7 +143,10 @@ async def test_query_metrics_for_stream_outcomes(
         "queue_ms": 0, "total_ms": total_ms, "first_text_ms": first_text_ms, "retry_count": 0,
     }
     metric_logs = [entry for entry in logs if entry.record["message"] == "问答耗时与重试统计"]
-    assert len(metric_logs) == 1 and metric_logs[0].record["extra"] == {"metrics": metrics}
+    assert result.request_id
+    assert len(metric_logs) == 1 and metric_logs[0].record["extra"] == {
+        "metrics": metrics, "request_id": result.request_id,
+    }
     output = json.dumps(metrics) + "".join(logs)
     for sensitive in (question, first_answer, last_answer, "test-cookie", "test-bkn"):
         assert sensitive not in output
@@ -198,18 +201,28 @@ async def test_expired_reused_session_rebuilds_and_retries(
         expired = Response(content_type="application/json", data=signal)
     answer = Response([sse(text_frame("新会话回答"))])
     post = attach_response(client, monkeypatch, expired)
+    request_ids = []
+
+    async def send(*args, **kwargs):
+        request_ids.append(current_query_request_id())
+        return next(responses)
 
     async def rebuild():
         assert expired.closed
         return "new-session"
 
     client.init_session.side_effect = rebuild
-    post.side_effect = [expired, answer]
-    messages = [msg async for msg in client.ask_question("test", "old-session")]
+    responses = iter((expired, answer))
+    post.side_effect = send
+    messages = []
+    async for message in client.ask_question("test", "old-session"):
+        assert current_query_request_id() is None
+        messages.append(message)
 
     client.init_session.assert_awaited_once_with()
     requests = [call.kwargs["json"] for call in post.await_args_list]
     assert [request["session_id"] for request in requests] == ["old-session", "new-session"]
+    assert len(request_ids) == 2 and request_ids[0] and request_ids[0] == request_ids[1]
     assert [request["question"] for request in requests] == ["test", "test"]
     assert [message.content for message in messages] == ["新会话回答"]
     assert expired.closed and answer.closed
