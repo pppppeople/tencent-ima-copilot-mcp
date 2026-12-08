@@ -375,7 +375,7 @@ def _save_markdown(path: Path, payload: dict[str, Any]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Query IMA MCP")
-    parser.add_argument("question", nargs="?", help="Question to ask IMA")
+    parser.add_argument("question", nargs="?", help="Question to ask IMA (use - to read stdin)")
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--kb", help="Optional configured knowledge base ID or alias")
     targets.add_argument(
@@ -455,6 +455,10 @@ def main() -> None:
         sys.exit(0 if payload["ok"] else 1)
     if args.question is None:
         parser.error("必须提供 question，或使用 --list-kbs、--check-config 或 --check-server")
+    if args.question == "-":
+        args.question = sys.stdin.read()
+        if not args.question.strip():
+            parser.error("标准输入为空，请提供一条问题")
 
     try:
         output_mode = "references_first" if args.references_first else "full"

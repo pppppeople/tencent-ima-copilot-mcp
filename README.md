@@ -313,6 +313,16 @@ knowledge_base_id: "7305806844290061"
 - `references_first` 保留与 `full` 完全相同的结构化 `references`（数量、字段和顺序均一致）。MCP 的 `content` 只返回预览文本块，CLI 的 `answer` 也只包含该预览。预览最多 **500 个 Unicode 字符**（`ANSWER_PREVIEW_MAX_CHARS`，含省略号及适用时的原有「截断」提示）。失败时文本块显示错误提示，同样受此上限约束，结构化 `error` 保留完整内容。
 - `output_limited` 仅在精简模式的问答结果中提供。仅当输出文本因长度上限被缩短时为 `true`。`truncated` 继续表示上游回答未完整接收，两者可同时为 `true`。展示长度限制不影响 `status`、协议 `isError` 或 CLI 退出码。精简模式保留问答状态、错误和恢复建议，CLI 也透传服务端提供的引用计数、引用状态和解析诊断。
 
+#### CLI 从标准输入读取问题
+
+```bash
+printf '总结处理流程。\n列出审批步骤。\n' | python query_ima.py - --kb kb-example --timeout 30
+```
+
+用 `-` 代替问题位置参数，读取标准输入直到 EOF。所有文本作为同一条问题提交，保留空行和末尾换行。
+空输入、仅有空白或额外的问题位置参数都会以状态码 `2` 拒绝。`ima-query -` 用法相同，
+可继续搭配 `--kb`、`--timeout` 和原有的输出选项。
+
 #### CLI 纯正文输出
 
 ```bash

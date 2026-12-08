@@ -1,5 +1,9 @@
+import sys
+from io import StringIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from fastmcp.client.transports import StreamableHttpTransport
 
 import query_ima
@@ -46,3 +50,35 @@ def test_remote_mcp_transport_preserves_default_proxy_behavior():
     url = "https://mcp.example.com/mcp"
 
     assert mcp_transport(url) == url
+
+
+@pytest.mark.parametrize("stdin", ["", " \n\t\n"])
+def test_cli_rejects_blank_stdin(monkeypatch, capsys, stdin):
+    ask = AsyncMock()
+    monkeypatch.setattr(query_ima, "query", ask)
+    monkeypatch.setattr(sys, "argv", ["ima-query", "-"])
+    monkeypatch.setattr(sys, "stdin", StringIO(stdin))
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 2
+    assert "标准输入为空" in capsys.readouterr().err
+    ask.assert_not_called()
+
+
+@pytest.mark.parametrize("arguments", [["-", "额外问题"], ["额外问题", "-"]])
+def test_cli_rejects_stdin_with_positional_question(monkeypatch, capsys, arguments):
+    ask = AsyncMock()
+    monkeypatch.setattr(query_ima, "query", ask)
+    monkeypatch.setattr(sys, "argv", ["ima-query", *arguments])
+    stdin = StringIO("标准输入中的问题\n")
+    monkeypatch.setattr(sys, "stdin", stdin)
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+    assert stdin.tell() == 0
+    ask.assert_not_called()

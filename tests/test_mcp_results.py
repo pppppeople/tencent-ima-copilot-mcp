@@ -5,6 +5,7 @@ import importlib
 import json
 import socket
 import sys
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -223,6 +224,34 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, mode, se
     else:
         expected["answer"] += "\n\n### 📚 参考资料\n\n1. **合成资料**\n   > 合成简介"
     assert captured.out == json.dumps(expected, ensure_ascii=False) + "\n"
+
+
+def test_cli_stdin_matches_positional_question(offline_server, monkeypatch, capsys, tmp_path):
+    question = "  总结处理流程。\n\n列出审批步骤。\n"
+    env_file = tmp_path / "cli.env"
+    env_file.write_text("IMA_KNOWLEDGE_BASE_IDS=test-kb\n")
+    monkeypatch.setenv("IMA_ENV_FILE", str(env_file))
+    monkeypatch.setenv("IMA_KB_ALIASES", "handbook=test-kb")
+    monkeypatch.setenv("IMA_KNOWLEDGE_BASE_IDS", "test-kb")
+    ask = AsyncMock(return_value=answer())
+    monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
+    options = ["--kb", "handbook", "--timeout", "12.5", "--references-first"]
+
+    def run_cli(argument):
+        monkeypatch.setattr(sys, "argv", ["ima-query", argument, *options])
+        with pytest.raises(SystemExit) as exited:
+            query_ima.main()
+        assert exited.value.code == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        ask.assert_awaited_once_with(question, timeout=12.5, knowledge_base_id="test-kb")
+        ask.reset_mock()
+        return json.loads(captured.out)
+
+    positional = run_cli(question)
+    monkeypatch.setattr(sys, "stdin", StringIO(question))
+    assert run_cli("-") == positional
+    assert positional["question"] == question
 
 
 @pytest.mark.parametrize(
