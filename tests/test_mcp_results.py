@@ -356,11 +356,12 @@ def test_cli_transport_exception_preserves_exit_code(offline_server, monkeypatch
     captured = capsys.readouterr()
     if mode == ["--answer-only"]:
         assert captured.out == ""
-        assert "模拟连接失败" in captured.err
+        assert captured.err.strip() == "问答调用异常：ConnectionError"
     elif mode == ["--references-only"]:
         assert captured.err == ""
         payload = json.loads(captured.out)
-        assert payload["error"] == "模拟连接失败"
+        assert payload["error"] == "ConnectionError"
+        assert payload["error_category"] == "ConnectionError"
         assert payload["status"] == "failed"
         assert payload["truncated"] is False
         assert payload["reference_status"] == "absent"
@@ -372,7 +373,8 @@ def test_cli_transport_exception_preserves_exit_code(offline_server, monkeypatch
         assert json.loads(captured.out) == {
             "ok": False, "question": "测试问题", "answer": "",
             "request_id": None,
-            "error_stage": None, "error": "模拟连接失败",
+            "error_stage": None, "error": "ConnectionError",
+            "error_category": "ConnectionError",
         }
 
 
@@ -435,12 +437,13 @@ def test_cli_markdown_replace_failure_leaves_existing_file_intact(
     output.write_text("已有内容", encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["ima-query", "测试问题", "--save-md", str(output)])
     before = set(tmp_path.iterdir())
+    secret = "sentinel-fake-export-token"
 
     def fail_replace(source, target):
         assert source.parent == output.parent
         assert target == output
         assert "第一行" in source.read_text(encoding="utf-8")
-        raise PermissionError("模拟目标路径无法替换")
+        raise PermissionError(secret)
 
     monkeypatch.setattr(Path, "replace", fail_replace)
     with pytest.raises(SystemExit) as exited:
@@ -450,8 +453,9 @@ def test_cli_markdown_replace_failure_leaves_existing_file_intact(
     ask.assert_awaited_once()
     captured = capsys.readouterr()
     assert json.loads(captured.out)["status"] == "complete"
-    assert "Markdown 导出失败" in captured.err
-    assert "模拟目标路径无法替换" in captured.err
+    assert captured.err.strip() == "Markdown 导出失败：PermissionError"
+    assert secret not in captured.err
+    assert secret not in captured.out
     assert output.read_text(encoding="utf-8") == "已有内容"
     assert set(tmp_path.iterdir()) == before
 

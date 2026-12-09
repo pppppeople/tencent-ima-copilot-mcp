@@ -259,6 +259,28 @@ def _references_only(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _exception_diagnostic(exc: Exception) -> dict[str, Any]:
+    status = None
+    if isinstance(exc, httpx.HTTPStatusError):
+        category = "http_status"
+        status = exc.response.status_code
+    elif isinstance(exc, McpError) and exc.error.code == httpx.codes.REQUEST_TIMEOUT:
+        category = "timeout"
+        status = int(httpx.codes.REQUEST_TIMEOUT)
+    elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        category = "timeout"
+    elif isinstance(exc, httpx.RequestError):
+        category = "network"
+    else:
+        category = type(exc).__name__
+
+    diagnostic: dict[str, Any] = {"error_category": category, "error": category}
+    if type(status) is int and 100 <= status <= 599:
+        diagnostic["http_status"] = status
+        diagnostic["error"] = f"{category} (HTTP {status})"
+    return diagnostic
+
+
 async def query(
     question: str,
     knowledge_base_id: str | None = None,
@@ -545,16 +567,19 @@ def main() -> None:
             try:
                 _save_markdown(args.save_md, payload)
             except (OSError, ValueError) as exc:
-                print(f"Markdown 导出失败：{exc}", file=sys.stderr)
+                diagnostic = _exception_diagnostic(exc)
+                print(f"Markdown 导出失败：{diagnostic['error']}", file=sys.stderr)
                 sys.exit(1)
         sys.exit(0 if payload["ok"] else 2)
     except Exception as exc:
+        diagnostic = _exception_diagnostic(exc)
         if args.answer_only:
-            detail = str(exc) or type(exc).__name__
-            print(f"问答调用异常：{detail}", file=sys.stderr)
+            print(f"问答调用异常：{diagnostic['error']}", file=sys.stderr)
             sys.exit(1)
         if args.references_only:
-            payload = _query_payload(args.question, structured={"error": str(exc)})
+            payload = _query_payload(args.question, structured=diagnostic)
+            if "http_status" in diagnostic:
+                payload["http_status"] = diagnostic["http_status"]
             print(json.dumps(_references_only(payload), ensure_ascii=False))
             sys.exit(1)
         print(
@@ -565,7 +590,7 @@ def main() -> None:
                     "answer": "",
                     "request_id": None,
                     "error_stage": None,
-                    "error": str(exc),
+                    **diagnostic,
                 },
                 ensure_ascii=False,
             )

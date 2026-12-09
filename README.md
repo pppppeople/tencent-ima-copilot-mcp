@@ -250,6 +250,8 @@ IMA_MCP_URL=http://127.0.0.1:8082/mcp ima-query --check-server
 
 ### 统一诊断
 
+CLI 的 Markdown 导出失败和顶层问答异常仅输出错误分类及可用的 HTTP 状态码，省略异常原文。顶层问答异常的 JSON 提供 `error_category`、安全摘要 `error`，有 HTTP 状态码时另提供 `http_status`。本地文件异常通常只有异常类型。
+
 ```bash
 python query_ima.py --doctor
 ima-query --doctor --kb handbook

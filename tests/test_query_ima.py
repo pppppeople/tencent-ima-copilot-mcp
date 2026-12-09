@@ -1,10 +1,14 @@
+import json
 import sys
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastmcp.client.transports import StreamableHttpTransport
+from mcp import McpError
+from mcp.types import ErrorData
 
 import query_ima
 from query_ima import content_to_text, mcp_transport
@@ -50,6 +54,57 @@ def test_remote_mcp_transport_preserves_default_proxy_behavior():
     url = "https://mcp.example.com/mcp"
 
     assert mcp_transport(url) == url
+
+
+@pytest.mark.parametrize("mode", [[], ["--answer-only"], ["--references-only"]])
+@pytest.mark.parametrize(
+    "category, status, make_error",
+    [
+        (
+            "http_status",
+            503,
+            lambda secret: httpx.HTTPStatusError(
+                secret,
+                request=httpx.Request("POST", "https://example.test/mcp"),
+                response=httpx.Response(503),
+            ),
+        ),
+        ("timeout", 408, lambda secret: McpError(ErrorData(code=408, message=secret))),
+        ("timeout", None, httpx.ReadTimeout),
+        ("network", None, httpx.ConnectError),
+        ("RuntimeError", None, RuntimeError),
+    ],
+)
+def test_cli_query_exception_omits_credentials(
+    monkeypatch, capsys, mode, category, status, make_error
+):
+    secret = "sentinel-fake-query-token"
+    ask = AsyncMock(side_effect=make_error(secret))
+    monkeypatch.setattr(query_ima, "query", ask)
+    monkeypatch.setattr(sys, "argv", ["ima-query", "测试问题", *mode])
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 1
+    ask.assert_awaited_once()
+    captured = capsys.readouterr()
+    assert secret not in captured.err
+    assert secret not in captured.out
+    summary = category if status is None else f"{category} (HTTP {status})"
+    if mode == ["--answer-only"]:
+        assert captured.err.strip() == f"问答调用异常：{summary}"
+        assert captured.out == ""
+    else:
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert payload["error_category"] == category
+        assert payload["error"] == summary
+        assert payload.get("http_status") == status
+        if mode == ["--references-only"]:
+            assert payload["references"] == []
+            assert "answer" not in payload
 
 
 @pytest.mark.parametrize("stdin", ["", " \n\t\n"])
