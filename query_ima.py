@@ -323,20 +323,10 @@ async def compare_kbs(
                 question, knowledge_base_id, output_mode=output_mode, timeout=timeout
             )
         except Exception as exc:
-            error_category = None
-            if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or (
-                isinstance(exc, McpError) and exc.error.code == httpx.codes.REQUEST_TIMEOUT
-            ):
-                error_category = "timeout"
-            elif isinstance(exc, httpx.RequestError):
-                error_category = "network"
             result = _query_payload(
                 question,
                 output_mode=output_mode,
-                structured={
-                    "error": str(exc) or type(exc).__name__,
-                    "error_category": error_category,
-                },
+                structured=_exception_diagnostic(exc),
             )
         results.append({"knowledge_base_id": knowledge_base_id, **result})
     return {

@@ -463,7 +463,7 @@ def test_compare_cli_continues_after_mcp_connection_error(monkeypatch, capsys, c
     assert code == 2
     assert [result["status"] for result in results] == ["complete", "failed", "complete"]
     assert results[1]["knowledge_base_id"] == "kb-fail"
-    assert results[1]["error"] == "synthetic MCP disconnect"
+    assert results[1]["error"] == "network"
     assert results[1]["error_category"] == "network"
     assert results[1]["error_stage"] is None
     assert results[1]["request_id"] is None

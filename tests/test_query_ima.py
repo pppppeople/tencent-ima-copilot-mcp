@@ -56,8 +56,7 @@ def test_remote_mcp_transport_preserves_default_proxy_behavior():
     assert mcp_transport(url) == url
 
 
-@pytest.mark.parametrize("mode", [[], ["--answer-only"], ["--references-only"]])
-@pytest.mark.parametrize(
+QUERY_EXCEPTION_CASES = pytest.mark.parametrize(
     "category, status, make_error",
     [
         (
@@ -75,6 +74,10 @@ def test_remote_mcp_transport_preserves_default_proxy_behavior():
         ("RuntimeError", None, RuntimeError),
     ],
 )
+
+
+@pytest.mark.parametrize("mode", [[], ["--answer-only"], ["--references-only"]])
+@QUERY_EXCEPTION_CASES
 def test_cli_query_exception_omits_credentials(
     monkeypatch, capsys, mode, category, status, make_error
 ):
@@ -105,6 +108,35 @@ def test_cli_query_exception_omits_credentials(
         if mode == ["--references-only"]:
             assert payload["references"] == []
             assert "answer" not in payload
+
+
+@pytest.mark.parametrize("mode", [[], ["--references-first"]])
+@QUERY_EXCEPTION_CASES
+def test_cli_compare_exception_omits_credentials(
+    monkeypatch, capsys, mode, category, status, make_error
+):
+    secret = "sentinel-fake-compare-token"
+    ask = AsyncMock(side_effect=make_error(secret))
+    monkeypatch.setattr(query_ima, "query", ask)
+    monkeypatch.setattr(
+        sys, "argv", ["ima-query", "对照问题", "--compare-kbs", "kb-a", *mode]
+    )
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 2
+    ask.assert_awaited_once()
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert secret not in captured.out
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    (result,) = payload["results"]
+    assert result["knowledge_base_id"] == "kb-a"
+    assert result["error_category"] == category
+    summary = category if status is None else f"{category} (HTTP {status})"
+    assert result["error"] == summary
 
 
 @pytest.mark.parametrize("stdin", ["", " \n\t\n"])

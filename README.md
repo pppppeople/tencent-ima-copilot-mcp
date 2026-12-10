@@ -384,6 +384,7 @@ JSON 顶层包含 `ok`、`question` 和按查询顺序排列的 `results`。每�
 和单问答 JSON 字段组成，包括各自的 `request_id`、`status`、`answer`、`references` 及适用的错误信息。
 如果某个知识库失败或 MCP 调用异常，CLI 记录该项并继续查询后续知识库。所有结果完整时
 `ok=true`、退出码为 `0`；有任一部分回答或失败时 `ok=false`、退出码为 `2`。
+MCP 调用抛出异常时，该库的 `error` 只包含错误分类及适用的 HTTP 状态码，例如 `http_status (HTTP 503)`。
 `tests/test_qa_replay.py` 使用假凭证、HTTP 回放和模拟时钟验证对照输出、单库失败隔离与超时预算。
 
 #### CLI 本地 Markdown 导出
