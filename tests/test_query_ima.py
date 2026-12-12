@@ -1,6 +1,6 @@
 import json
 import sys
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -151,6 +151,46 @@ def test_cli_rejects_blank_stdin(monkeypatch, capsys, stdin):
 
     assert exited.value.code == 2
     assert "标准输入为空" in capsys.readouterr().err
+    ask.assert_not_called()
+
+
+@pytest.mark.parametrize("errors", ["strict", "surrogateescape"])
+def test_cli_rejects_undecodable_stdin(monkeypatch, capsys, errors):
+    ask = AsyncMock()
+    monkeypatch.setattr(query_ima, "query", ask)
+    monkeypatch.setattr(sys, "argv", ["ima-query", "-"])
+
+    with TextIOWrapper(BytesIO(b"\xff\n"), encoding="utf-8", errors=errors) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        with pytest.raises(SystemExit) as exited:
+            query_ima.main()
+
+    assert exited.value.code == 2
+    diagnostic = capsys.readouterr()
+    assert diagnostic.out == ""
+    assert "无法读取标准输入" in diagnostic.err
+    assert "Traceback" not in diagnostic.err
+    ask.assert_not_called()
+
+
+def test_cli_reports_failed_stdin_read_without_exception_text(monkeypatch, capsys):
+    class BrokenInput(StringIO):
+        def read(self):
+            raise OSError("synthetic private path")
+
+    ask = AsyncMock()
+    monkeypatch.setattr(query_ima, "query", ask)
+    monkeypatch.setattr(sys, "argv", ["ima-query", "-"])
+    monkeypatch.setattr(sys, "stdin", BrokenInput())
+
+    with pytest.raises(SystemExit) as exited:
+        query_ima.main()
+
+    assert exited.value.code == 2
+    diagnostic = capsys.readouterr()
+    assert diagnostic.out == ""
+    assert "无法读取标准输入" in diagnostic.err
+    assert "synthetic private path" not in diagnostic.err
     ask.assert_not_called()
 
 

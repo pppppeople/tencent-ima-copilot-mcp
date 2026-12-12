@@ -11,8 +11,10 @@ IMA Cookie 更新工具
 
 import argparse
 import os
+import re
 import tempfile
 import sys
+from io import StringIO
 from pathlib import Path
 
 ENV_FILE = Path(
@@ -25,34 +27,54 @@ def validate_env_value(value: str) -> None:
         raise ValueError("env values must fit on one line")
 
 
+def _append_env_items(lines: list[str], items: dict[str, str]) -> list[str]:
+    from dotenv.parser import parse_stream
+
+    updated = []
+    for binding in parse_stream(StringIO("".join(lines))):
+        statement = binding.original.string
+        item = items.get((binding.key or "").lower())
+        if item is not None and binding.value is not None:
+            if item not in (part.strip() for part in binding.value.split(",")):
+                # Insert inside the value, leaving its quoting and comment intact.
+                raw_value = re.sub(r"^[^\S\r\n]*", "", statement.partition("=")[2])
+                if raw_value.startswith(("'", '"')):
+                    quote = raw_value[0]
+                    end = re.match(rf"{quote}(?:\\{quote}|[^{quote}])*{quote}", raw_value).end() - 1
+                else:
+                    value = re.split(r"[^\S\r\n]+#|[\r\n]", raw_value, maxsplit=1)[0]
+                    end = len(value.rstrip())
+                index = len(statement) - len(raw_value) + end
+                separator = "," if binding.value.strip() else ""
+                statement = statement[:index] + separator + item + statement[index:]
+        updated.append(statement)
+    return StringIO("".join(updated), newline="").readlines()
+
+
 def write_env_values(path: Path, values: dict, append_existing: dict | None = None) -> None:
     append_existing = append_existing or {}
     for value in (*values.values(), *append_existing.values()):
         validate_env_value(value)
 
+    # Resolve the target so atomic replacement preserves the configured symlink.
+    path = path.resolve()
     try:
         with path.open(encoding="utf-8", newline="") as source:
             lines = source.readlines()
     except FileNotFoundError:
         lines = []
 
+    if append_existing:
+        items = {key.lower(): value for key, value in append_existing.items()}
+        lines = _append_env_items(lines, items)
     missing = dict(values)
     for index, line in enumerate(lines):
         body = line.rstrip("\r\n")
-        key, separator, old = body.partition("=")
-        if not separator:
+        key, separator, _ = body.partition("=")
+        if not separator or key not in values:
             continue
-        if key in values:
-            new = values[key]
-            missing.pop(key, None)
-        elif key in append_existing:
-            item = append_existing[key]
-            if item in (part.strip() for part in old.split(",")):
-                continue
-            new = old + ("," if old else "") + item
-        else:
-            continue
-        lines[index] = key + "=" + new + line[len(body):]
+        missing.pop(key, None)
+        lines[index] = key + "=" + values[key] + line[len(body):]
     if missing and lines and not lines[-1].endswith(("\r", "\n")):
         lines.append("\n")
     lines.extend(f"{key}={value}\n" for key, value in missing.items())

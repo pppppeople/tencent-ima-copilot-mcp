@@ -4,6 +4,7 @@ from email.message import Message
 from unittest.mock import Mock
 
 import pytest
+from dotenv import dotenv_values
 
 import ima_auth_receiver as receiver
 import update_cookie
@@ -84,6 +85,73 @@ def test_selected_kb(env_file, restart):
     assert restart.call_count == 2
 
 
+@pytest.mark.parametrize(("assignment", "expected", "key"), [
+    (
+        b'IMA_KNOWLEDGE_BASE_IDS="11111111,22222222" # keep\r\n',
+        b'IMA_KNOWLEDGE_BASE_IDS="11111111,22222222,87654321" # keep\r\n',
+        "IMA_KNOWLEDGE_BASE_IDS",
+    ),
+    (
+        b"export IMA_KNOWLEDGE_BASE_IDS = 11111111,22222222 # keep\r\n",
+        b"export IMA_KNOWLEDGE_BASE_IDS = 11111111,22222222,87654321 # keep\r\n",
+        "IMA_KNOWLEDGE_BASE_IDS",
+    ),
+    (
+        b"knowledgeBaseIds='11111111,\r\n22222222'\r\n",
+        b"knowledgeBaseIds='11111111,\r\n22222222,87654321'\r\n",
+        "knowledgeBaseIds",
+    ),
+])
+def test_selected_kb_preserves_dotenv_list_syntax(env_file, restart, assignment, expected, key):
+    unrelated = b'# keep unchanged\r\nOTHER="value # keep"\r\n'
+    env_file.write_bytes(unrelated + assignment)
+    for _ in range(2):
+        assert post({**AUTH, "knowledgeBaseId": "87654321"}, HEADERS)[0] == 200
+    assert env_file.read_bytes().startswith(unrelated + expected)
+    assert [part.strip() for part in dotenv_values(env_file)[key].split(",")] == [
+        "11111111", "22222222", "87654321",
+    ]
+
+
+def test_question_text_cannot_set_kb(env_file, restart):
+    payload = {
+        **AUTH,
+        "body": json.dumps({"question": "请查询 knowledge base 工单 123456789 的处理步骤"}),
+    }
+    status, result = post(payload, HEADERS)
+    assert status == 200
+    assert result["knowledgeBaseUpdated"] is False
+    assert env_file.read_bytes().startswith(INITIAL)
+    restart.assert_called_once()
+
+
+def test_explicit_nested_kb_in_json_body(env_file, restart):
+    payload = {
+        **AUTH,
+        "url": "https://ima.qq.com/wikis/99999999",
+        "body": json.dumps({
+            "question": "请查询 knowledge base 工单 123456789 的处理步骤",
+            "options": [{"knowledge_base_id": 87654321}],
+        }),
+    }
+    status, result = post(payload, HEADERS)
+    assert status == 200
+    assert result["knowledgeBaseId"] == "87654321"
+    assert dotenv_values(env_file)["IMA_KNOWLEDGE_BASE_ID"] == "87654321"
+
+
+def test_nested_kb_fields_are_scanned_once(env_file, restart, monkeypatch):
+    body = {}
+    for _ in range(8):
+        body = {"knowledgeBaseId": body}
+    scan = Mock(wraps=receiver.find_knowledge_base_id)
+    monkeypatch.setattr(receiver, "find_knowledge_base_id", scan)
+    status, result = post({**AUTH, "body": body}, HEADERS)
+    assert status == 200
+    assert result["knowledgeBaseUpdated"] is False
+    scan.assert_called_once()
+
+
 @pytest.mark.parametrize("key", ["bkn", "cookie", "knowledgeBaseId"])
 def test_invalid_post(key, env_file, restart):
     assert post({**AUTH, key: "87654321\n"}, HEADERS)[0] == 400
@@ -106,6 +174,17 @@ def test_literal_and_atomic_updates(env_file):
         with pytest.raises(ValueError):
             update_cookie.update_env("changed", cookie + newline)
         assert env_file.read_bytes() == before
+
+
+def test_atomic_update_preserves_config_symlink(env_file, monkeypatch):
+    link = env_file.with_name("linked.env")
+    link.symlink_to(env_file.name)
+    monkeypatch.setattr(update_cookie, "ENV_FILE", link)
+    update_cookie.update_env("fake", "syn-cookie")
+    assert link.is_symlink()
+    assert link.readlink() == env_file.relative_to(env_file.parent)
+    assert dotenv_values(env_file)["IMA_X_IMA_COOKIE"] == "syn-cookie"
+    assert env_file.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize(("length", "status"), [

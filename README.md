@@ -169,6 +169,10 @@ npx @modelcontextprotocol/inspector
 `IMA_ENV_FILE` 指定认证文件；`IMA_RUNTIME_DIR` 指定日志根，两者独立。
 启动脚本默认使用上表私人路径；直接运行 `ima-mcp` 时仍按[启动示例](#4-启动服务器)显式提供 `IMA_ENV_FILE`，兼容配置读取器也支持工作目录的 `.env`，但不自动创建它。自定义路径按其用途保持私人边界，不因改变工作目录把运行日志落进源码。新增一次性导出放项目 `artifacts/<任务>/`，按需建立 outputs/sources/tmp/backups；不移动或删除现役运行数据。`tests/test_storage_paths.py` 使用假认证与临时 home 验证实际 writer 的默认及覆盖路径，不联系真实 IMA。
 
+登录态助手原子更新 `IMA_ENV_FILE`。路径为符号链接时，原子替换作用于目标文件，目标权限为 `0600`。收到知识库 ID 时，接收器会更新 `IMA_KNOWLEDGE_BASE_ID`，并在已有的 `IMA_KNOWLEDGE_BASE_IDS` 或 `knowledgeBaseIds` 列表末尾追加该 ID，保留原值、引号和注释，已存在的 ID 只保留原记录。
+
+书签和接收器从请求的知识库字段或 URL 识别 ID，问答正文中的编号不会用于更新配置。Chrome 扩展按同一页面捕获凭证的顺序等待本机接收器确认，后续请求可重试提交失败的凭证。可用 `node --test tests/test_auth_listener.cjs` 离线验证书签与扩展行为。
+
 ## 可用的 MCP 工具
 
 ### 已配置知识库发现
@@ -335,7 +339,7 @@ printf '总结处理流程。\n列出审批步骤。\n' | python query_ima.py - 
 ```
 
 用 `-` 代替问题位置参数，读取标准输入直到 EOF。所有文本作为同一条问题提交，保留空行和末尾换行。
-空输入、仅有空白或额外的问题位置参数都会以状态码 `2` 拒绝。`ima-query -` 用法相同，
+空输入、仅有空白、无法读取或解码的输入，以及额外的问题位置参数都会以状态码 `2` 拒绝。`ima-query -` 用法相同，
 可继续搭配 `--kb`、`--timeout` 和原有的输出选项。
 
 #### CLI 纯正文输出

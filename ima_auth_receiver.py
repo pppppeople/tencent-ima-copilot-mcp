@@ -18,7 +18,7 @@ from time import monotonic
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from update_cookie import ENV_FILE, parse_headers_block, update_env, validate_env_value, write_env_values
 
@@ -34,7 +34,39 @@ LOG_FILE = RUNTIME_DIR / "logs" / "ima_auth_receiver.log"
 UPDATE_LOCK = Lock()
 
 
-BOOKMARKLET = r"""javascript:(()=>{alert('御札已发动。少女祈祷中：接下来我会监听 IMA 请求；现在在目标知识库里问一句。');const endpoint='http://127.0.0.1:8787/ima-auth';const norm=h=>{const out={};if(!h)return out;if(typeof Headers!=='undefined'&&h instanceof Headers){h.forEach((v,k)=>out[k.toLowerCase()]=v);return out}if(Array.isArray(h)){for(const [k,v]of h)out[String(k).toLowerCase()]=String(v);return out}for(const k of Object.keys(h))out[k.toLowerCase()]=String(h[k]);return out};const pickKb=x=>{try{if(!x)return null;if(typeof x==='string'){let m=x.match(/knowledgeBaseId%22%3A%22(\d{8,})|knowledgeBaseId[\"'=:%]+(\d{8,})|relatedUrl[\"'=:%]+(\d{8,})|(?:knowledge_base_id|knowledgeBaseId)[^0-9]{0,20}(\d{8,})|(?:kb|wiki|wikis|knowledge)[^0-9]{0,20}(\d{8,})/i);return m&&(m[1]||m[2]||m[3]||m[4]||m[5])}if(typeof x==='object'){for(const [k,v]of Object.entries(x)){if(/knowledge.?base.?id|relatedurl/i.test(k)&&String(v).match(/^\d{8,}$/))return String(v);const r=pickKb(v);if(r)return r}}return null}catch(e){return null}};let sent=false,last={};const push=async(h,body,url)=>{const m=norm(h);last={...last,...m};const bkn=last['x-ima-bkn'];const cookie=last['x-ima-cookie'];const kb=pickKb(body)||pickKb(url)||pickKb(location.href)||last.kb;if(kb)last.kb=kb;if(!bkn||!cookie)return;if(sent&&(!kb||kb===last.sentKb))return;sent=true;last.sentKb=kb;try{const r=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json','x-ima-receiver':'1'},body:JSON.stringify({bkn,cookie,knowledgeBaseId:kb||null,url:String(url||location.href),body:typeof body==='string'?body.slice(0,5000):body})});const t=await r.text();alert(r.ok?'IMA 登录态/知识库御札已更新，扣子可以用了。':'御札更新失败：'+t.slice(0,300))}catch(e){sent=false;alert('没有连上本机接收结界：'+e.message)}};if(window.__codexImaHooked){alert('扣子已经在监听了。现在在 IMA 知识库里随便问一句就行。');return}window.__codexImaHooked=true;const hit=u=>String(u||'').includes('/cgi-bin/assistant/qa')||String(u||'').includes('/cgi-bin/session_logic/init_session');const oldFetch=window.fetch;window.fetch=function(input,init){try{const url=String((input&&input.url)||input||'');if(hit(url))push((init&&init.headers)||(input&&input.headers),(init&&init.body)||(input&&input.body),url)}catch(e){}return oldFetch.apply(this,arguments)};const proto=XMLHttpRequest.prototype;const oldOpen=proto.open;const oldSet=proto.setRequestHeader;const oldSend=proto.send;proto.open=function(method,url){this.__codexImaUrl=String(url||'');this.__codexImaHeaders={};return oldOpen.apply(this,arguments)};proto.setRequestHeader=function(k,v){try{this.__codexImaHeaders[String(k).toLowerCase()]=String(v)}catch(e){}return oldSet.apply(this,arguments)};proto.send=function(body){try{if(hit(this.__codexImaUrl))push(this.__codexImaHeaders,body,this.__codexImaUrl)}catch(e){}return oldSend.apply(this,arguments)}})()"""
+BOOKMARKLET = r"""javascript:(()=>{alert('御札已发动。少女祈祷中：接下来我会监听 IMA 请求；现在在目标知识库里问一句。');const endpoint='http://127.0.0.1:8787/ima-auth';const norm=h=>{const out={};if(!h)return out;if(typeof Headers!=='undefined'&&h instanceof Headers){h.forEach((v,k)=>out[k.toLowerCase()]=v);return out}if(Array.isArray(h)){for(const [k,v]of h)out[String(k).toLowerCase()]=String(v);return out}for(const k of Object.keys(h))out[k.toLowerCase()]=String(h[k]);return out};
+const pickUrlKb = value => {
+  let url = String(value || '');
+  try { url = decodeURIComponent(url); } catch (_) {}
+  const match = url.match(/(?:knowledge_base_id|knowledgeBaseId|relatedUrl|kb|wiki|wikis|knowledge)[^0-9]{0,30}(\d{8,})/i);
+  return match && match[1];
+};
+const pickBodyKb = body => {
+  try {
+    const pending = [typeof body === 'string' ? JSON.parse(body) : body];
+    while (pending.length) {
+      const value = pending.pop();
+      if (!value || typeof value !== 'object') continue;
+      const children = [];
+      for (const [key, item] of Object.entries(value)) {
+        if (item && typeof item === 'object') {
+          children.push(item);
+          continue;
+        }
+        if (!/^(?:knowledge_?base_?id|relatedurl)$/i.test(key)) continue;
+        const text = String(item).trim();
+        if (/^\d{8,}$/.test(text)) return text;
+        if (/^relatedurl$/i.test(key)) {
+          const id = pickUrlKb(text);
+          if (id) return id;
+        }
+      }
+      pending.push(...children.reverse());
+    }
+  } catch (_) {}
+  return null;
+}
+;let sent=false,last={};const push=async(h,body,url)=>{const m=norm(h);last={...last,...m};const bkn=last['x-ima-bkn'];const cookie=last['x-ima-cookie'];const kb=pickBodyKb(body)||pickUrlKb(url)||pickUrlKb(location.href)||last.kb;if(kb)last.kb=kb;if(!bkn||!cookie)return;if(sent&&(!kb||kb===last.sentKb))return;sent=true;last.sentKb=kb;try{const r=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json','x-ima-receiver':'1'},body:JSON.stringify({bkn,cookie,knowledgeBaseId:kb||null,url:String(url||location.href),body:typeof body==='string'?body.slice(0,5000):body})});const t=await r.text();alert(r.ok?'IMA 登录态/知识库御札已更新，扣子可以用了。':'御札更新失败：'+t.slice(0,300))}catch(e){sent=false;alert('没有连上本机接收结界：'+e.message)}};if(window.__codexImaHooked){alert('扣子已经在监听了。现在在 IMA 知识库里随便问一句就行。');return}window.__codexImaHooked=true;const hit=u=>String(u||'').includes('/cgi-bin/assistant/qa')||String(u||'').includes('/cgi-bin/session_logic/init_session');const oldFetch=window.fetch;window.fetch=function(input,init){try{const url=String((input&&input.url)||input||'');if(hit(url))push((init&&init.headers)||(input&&input.headers),(init&&init.body)||(input&&input.body),url)}catch(e){}return oldFetch.apply(this,arguments)};const proto=XMLHttpRequest.prototype;const oldOpen=proto.open;const oldSet=proto.setRequestHeader;const oldSend=proto.send;proto.open=function(method,url){this.__codexImaUrl=String(url||'');this.__codexImaHeaders={};return oldOpen.apply(this,arguments)};proto.setRequestHeader=function(k,v){try{this.__codexImaHeaders[String(k).toLowerCase()]=String(v)}catch(e){}return oldSet.apply(this,arguments)};proto.send=function(body){try{if(hit(this.__codexImaUrl))push(this.__codexImaHeaders,body,this.__codexImaUrl)}catch(e){}return oldSend.apply(this,arguments)}})()""".replace("\n", "")
 BOOKMARKLET_HREF = html.escape(BOOKMARKLET, quote=True)
 
 
@@ -121,44 +153,67 @@ def restart_ima_mcp() -> str:
 
 
 def update_knowledge_base_env(knowledge_base_id: str) -> None:
-    write_env_values(ENV_FILE, {"IMA_KNOWLEDGE_BASE_ID": knowledge_base_id},
-                     {"IMA_KNOWLEDGE_BASE_IDS": knowledge_base_id})
+    write_env_values(
+        ENV_FILE,
+        {"IMA_KNOWLEDGE_BASE_ID": knowledge_base_id},
+        {"IMA_KNOWLEDGE_BASE_IDS": knowledge_base_id, "knowledgeBaseIds": knowledge_base_id},
+    )
 
 
-def find_knowledge_base_id(value, *, id_field=False) -> str | None:
-    if value is None:
-        return None
-    if id_field and isinstance(value, int):
-        text = str(int(value))
-        return text if re.fullmatch(r"\d{8,}", text) else None
-    if isinstance(value, str):
-        if id_field:
-            validate_env_value(value)
-        match = re.search(
-            r"(?:knowledgeBaseId|knowledge_base_id|relatedUrl|kb|wiki|wikis|knowledge)[^0-9]{0,30}(\d{8,})",
-            value,
-            flags=re.IGNORECASE,
-        )
-        if match:
-            return match.group(1)
-        return value.strip() if id_field and re.fullmatch(r"\d{8,}", value.strip()) else None
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in {"bkn", "cookie", "headers"}:
-                continue
-            if re.search(r"knowledge.?base.?id|relatedurl", str(key), flags=re.IGNORECASE):
-                direct = find_knowledge_base_id(item, id_field=True)
-                if direct:
-                    return direct
-            nested = find_knowledge_base_id(item)
-            if nested:
-                return nested
-    if isinstance(value, list):
-        for item in value:
-            nested = find_knowledge_base_id(item)
-            if nested:
-                return nested
+def _knowledge_base_id_from_url(value: str) -> str | None:
+    match = re.search(
+        r"(?:knowledgeBaseId|knowledge_base_id|relatedUrl|kb|wiki|wikis|knowledge)[^0-9]{0,30}(\d{8,})",
+        unquote(value),
+        flags=re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
+def _structured_knowledge_base_id(value) -> str | None:
+    pending = [value]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, list):
+            pending.extend(reversed(value))
+        elif isinstance(value, dict):
+            children = []
+            for key, item in value.items():
+                if key.lower() in {"bkn", "cookie", "headers"}:
+                    continue
+                if isinstance(item, (dict, list)):
+                    children.append(item)
+                elif isinstance(item, (str, int)) and re.fullmatch(
+                    r"knowledge_?base_?id|relatedurl", key, flags=re.IGNORECASE
+                ):
+                    candidate = str(item)
+                    validate_env_value(candidate)
+                    if re.fullmatch(r"\d{8,}", candidate.strip()):
+                        return candidate.strip()
+                    if key.lower() == "relatedurl":
+                        from_url = _knowledge_base_id_from_url(candidate)
+                        if from_url:
+                            return from_url
+            pending.extend(reversed(children))
     return None
+
+
+def find_knowledge_base_id(payload: dict) -> str | None:
+    knowledge_base_id = _structured_knowledge_base_id(payload)
+    if knowledge_base_id:
+        return knowledge_base_id
+
+    body = payload.get("body")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, RecursionError):
+            body = None
+        knowledge_base_id = _structured_knowledge_base_id(body)
+        if knowledge_base_id:
+            return knowledge_base_id
+
+    url = payload.get("url")
+    return _knowledge_base_id_from_url(url) if isinstance(url, str) else None
 
 
 def extract_credentials(payload: dict) -> tuple[str | None, str | None]:

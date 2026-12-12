@@ -506,7 +506,12 @@ def main() -> None:
     if args.question is None:
         parser.error("必须提供 question，或使用 --list-kbs、--check-config、--check-server 或 --doctor")
     if args.question == "-":
-        args.question = sys.stdin.read()
+        try:
+            args.question = sys.stdin.read()
+            # A pipe using surrogateescape can return undecodable bytes as surrogate code points.
+            args.question.encode("utf-8")
+        except (OSError, UnicodeError):
+            parser.error("无法读取标准输入，请提供可解码的文本问题")
         if not args.question.strip():
             parser.error("标准输入为空，请提供一条问题")
 
