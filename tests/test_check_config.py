@@ -64,23 +64,111 @@ def test_environment_only_config(monkeypatch, capsys, key, configured):
     monkeypatch.setenv(key, configured)
     code, payload = run_check(monkeypatch, capsys, "--kb", "kb-a")
     assert code == 0
-    assert payload == {"ok": True, "check_config": True, "errors": []}
+    assert payload == {
+        "ok": True,
+        "check_config": True,
+        "errors": [],
+        "warnings": ["IMA_RUNTIME_DIR 不存在"],
+        "env_file": {"exists": False, "is_symlink": False, "mode": None},
+        "runtime_dir": {"status": "missing"},
+    }
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_readonly_env_file(tmp_path, monkeypatch, capsys, explicit):
+@pytest.mark.parametrize("mode", [0o400, 0o600, 0o644])
+def test_env_file_mode(tmp_path, monkeypatch, capsys, explicit, mode):
     path = tmp_path / ("chosen.env" if explicit else ".claude/ima/.env")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".claude/ima").mkdir(parents=True)
     path.write_text(
         "IMA_X_IMA_COOKIE=dummy-cookie-secret\nIMA_X_IMA_BKN=dummy-bkn-secret\n"
         "IMA_KNOWLEDGE_BASE_IDS=kb-a,kb-b\n", encoding="utf-8",
     )
-    path.chmod(0o400)
+    path.chmod(mode)
     if explicit:
-        monkeypatch.setenv("IMA_ENV_FILE", str(path))
+        monkeypatch.setenv("IMA_ENV_FILE", "~/chosen.env")
     code, payload = run_check(monkeypatch, capsys, "--kb", "kb-b")
-    assert code == 0 and payload["ok"]
-    assert path.stat().st_mode & 0o777 == 0o400
+    assert code == 0 and payload["ok"] and payload["errors"] == []
+    assert payload["env_file"] == {
+        "exists": True, "is_symlink": False, "mode": f"{mode:04o}",
+    }
+    assert payload["runtime_dir"] == {"status": "accessible"}
+    warnings = payload["warnings"]
+    if mode == 0o600:
+        assert warnings == []
+    elif mode == 0o644:
+        assert len(warnings) == 1 and "权限过宽（0644）" in warnings[0]
+    else:
+        assert len(warnings) == 1 and "权限为 0400" in warnings[0]
+    assert path.stat().st_mode & 0o777 == mode
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_env_file_symlink(tmp_path, monkeypatch, capsys, dangling):
+    path = tmp_path / "auth.env"
+    target = tmp_path / "dummy-cookie-secret"
+    if not dangling:
+        target.write_text(
+            "IMA_X_IMA_COOKIE=dummy-cookie-secret\nIMA_X_IMA_BKN=dummy-bkn-secret\n"
+            "IMA_KNOWLEDGE_BASE_ID=kb-a\n", encoding="utf-8",
+        )
+        target.chmod(0o644)
+    path.symlink_to(target.name)
+    monkeypatch.setenv("IMA_ENV_FILE", str(path))
+    monkeypatch.setenv("IMA_RUNTIME_DIR", str(tmp_path))
+    code, payload = run_check(monkeypatch, capsys)
+    assert code == (1 if dangling else 0)
+    assert payload["ok"] is not dangling
+    assert payload["env_file"] == {
+        "exists": not dangling, "is_symlink": True, "mode": None if dangling else "0644",
+    }
+    assert "符号链接" in payload["warnings"][0]
+    if not dangling:
+        assert "权限过宽（0644）" in payload["warnings"][1]
+        assert target.stat().st_mode & 0o777 == 0o644
+    assert path.readlink() == Path(target.name)
+
+
+def test_env_file_audit_does_not_open_file(tmp_path, monkeypatch):
+    path = tmp_path / "auth.env"
+    path.touch(mode=0o600)
+    monkeypatch.setenv("IMA_ENV_FILE", str(path))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Permission audit must use metadata only")
+
+    monkeypatch.setattr(Path, "open", forbidden)
+    warnings = []
+    assert query_ima._audit_env_file(warnings) == {
+        "exists": True, "is_symlink": False, "mode": "0600",
+    }
+    assert warnings == []
+
+
+@pytest.mark.parametrize("status", ["missing", "not_directory", "inaccessible"])
+def test_runtime_directory_warnings(tmp_path, monkeypatch, capsys, status):
+    path = tmp_path / "dummy-bkn-secret"
+    if status == "not_directory":
+        path.touch()
+    elif status == "inaccessible":
+        path.mkdir()
+
+        def denied(candidate, mode):
+            assert candidate == path
+            assert mode == os.R_OK | os.W_OK | os.X_OK
+            return False
+
+        monkeypatch.setattr(os, "access", denied)
+
+    auth(monkeypatch)
+    monkeypatch.setenv("IMA_KNOWLEDGE_BASE_ID", "kb-a")
+    monkeypatch.setenv("IMA_RUNTIME_DIR", f"~/{path.name}")
+    code, payload = run_check(monkeypatch, capsys)
+    assert code == 0 and payload["ok"] and payload["errors"] == []
+    assert payload["runtime_dir"] == {"status": status}
+    assert len(payload["warnings"]) == 1 and "IMA_RUNTIME_DIR" in payload["warnings"][0]
+    assert not (path / "logs").exists()
+    if status == "missing":
+        assert not path.exists()
 
 
 def test_environment_overrides_file(tmp_path, monkeypatch, capsys):
@@ -179,6 +267,8 @@ def test_bad_explicit_file(tmp_path, monkeypatch, capsys, kind):
     code, payload = run_check(monkeypatch, capsys)
     assert code == 1 and not payload["ok"]
     assert "IMA_ENV_FILE" in payload["errors"][0]
+    if kind == "missing":
+        assert payload["env_file"] == {"exists": False, "is_symlink": False, "mode": None}
 
 
 def test_no_implicit_working_directory_env(tmp_path, monkeypatch, capsys):

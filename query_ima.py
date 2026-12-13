@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import json
 import os
+import stat
 import sys
 from functools import partial
 from io import StringIO
@@ -56,6 +57,13 @@ def _mcp_client(*args: Any, **kwargs: Any) -> Any:
     return Client(*args, **kwargs)
 
 
+def _local_env_path() -> Path:
+    filename = os.environ.get("IMA_ENV_FILE", "~/.claude/ima/.env")
+    if not filename.strip():
+        raise ValueError
+    return Path(filename).expanduser()
+
+
 def _read_local_config() -> tuple[dict[str, str | None], list[str]]:
     """Read local settings without initializing clients or writing files."""
     from dotenv import dotenv_values
@@ -64,11 +72,8 @@ def _read_local_config() -> tuple[dict[str, str | None], list[str]]:
     errors: list[str] = []
     values: dict[str, str | None] = {}
     explicit_file = "IMA_ENV_FILE" in os.environ
-    filename = os.environ.get("IMA_ENV_FILE", "~/.claude/ima/.env")
     try:
-        if not filename.strip():
-            raise ValueError
-        path = Path(filename).expanduser()
+        path = _local_env_path()
         if explicit_file or path.exists():
             if not path.is_file():
                 raise ValueError
@@ -85,6 +90,52 @@ def _read_local_config() -> tuple[dict[str, str | None], list[str]]:
     values = {key.lower(): value for key, value in values.items()}
     values.update({key.lower(): value for key, value in os.environ.items()})
     return values, errors
+
+
+def _audit_env_file(warnings: list[str]) -> dict[str, bool | str | None]:
+    """Inspect the selected path and its target using metadata only."""
+    result: dict[str, bool | str | None] = {
+        "exists": None, "is_symlink": None, "mode": None,
+    }
+    try:
+        path = _local_env_path()
+        file_stat = path.lstat()
+        result["is_symlink"] = stat.S_ISLNK(file_stat.st_mode)
+        if result["is_symlink"]:
+            warnings.append("IMA_ENV_FILE 是符号链接，请确认目标文件")
+            file_stat = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        result["exists"] = False
+        if result["is_symlink"] is None:
+            result["is_symlink"] = False
+        return result
+    except (OSError, ValueError, RuntimeError):
+        warnings.append("无法检查 IMA_ENV_FILE 的文件元数据")
+        return result
+
+    result["exists"] = True
+    if os.name == "posix" and stat.S_ISREG(file_stat.st_mode):
+        mode = stat.S_IMODE(file_stat.st_mode)
+        result["mode"] = f"{mode:04o}"
+        if mode & ~0o600:
+            warnings.append(f"IMA_ENV_FILE 权限过宽（{mode:04o}），建议设为 0600")
+        elif mode != 0o600:
+            warnings.append(f"IMA_ENV_FILE 权限为 {mode:04o}，建议设为 0600")
+    return result
+
+
+def _runtime_dir_status() -> str:
+    try:
+        path = Path(os.environ.get("IMA_RUNTIME_DIR", "~/.claude/ima")).expanduser()
+        if not stat.S_ISDIR(path.stat().st_mode):
+            return "not_directory"
+        if os.access(path, os.R_OK | os.W_OK | os.X_OK):
+            return "accessible"
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return "inaccessible"
 
 
 def _config_value(values: dict[str, str | None], *names: str) -> str:
@@ -128,6 +179,16 @@ def _resolve_kb(
 def check_config(knowledge_base_id: str | None = None) -> dict[str, Any]:
     """Inspect local inputs only; never initialize clients or write configuration."""
     values, errors = _read_local_config()
+    warnings: list[str] = []
+    env_file = _audit_env_file(warnings)
+    runtime_status = _runtime_dir_status()
+    runtime_warning = {
+        "missing": "IMA_RUNTIME_DIR 不存在",
+        "not_directory": "IMA_RUNTIME_DIR 不是目录",
+        "inaccessible": "IMA_RUNTIME_DIR 路径无法访问或缺少读取、写入或遍历权限",
+    }.get(runtime_status)
+    if runtime_warning:
+        warnings.append(runtime_warning)
 
     for name in ("IMA_X_IMA_COOKIE", "IMA_X_IMA_BKN"):
         if not _config_value(values, name):
@@ -141,7 +202,14 @@ def check_config(knowledge_base_id: str | None = None) -> dict[str, Any]:
     except ValueError as exc:
         errors.append(str(exc))
 
-    return {"ok": not errors, "check_config": True, "errors": errors}
+    return {
+        "ok": not errors,
+        "check_config": True,
+        "errors": errors,
+        "warnings": warnings,
+        "env_file": env_file,
+        "runtime_dir": {"status": runtime_status},
+    }
 
 
 def _direct_httpx_client_factory(
