@@ -6,6 +6,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Literal, NamedTuple, Optional, Union
 
+from mcp.types import CallToolResult, TextContent
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -302,6 +303,60 @@ class AnswerResult(BaseModel):
         if not self.references:
             self.references = normalize_references(self.messages)
         return self
+
+
+AnswerOutputMode = Literal["full", "references_first"]
+ANSWER_PREVIEW_MAX_CHARS = 500
+
+
+def answer_call_result(
+    result: AnswerResult,
+    response: str,
+    output_mode: AnswerOutputMode,
+    reference_text: str = "",
+) -> CallToolResult:
+    """Serialize an answer without initializing the MCP server or its settings."""
+    structured_content = {
+        "ok": result.status == "complete",
+        "request_id": result.request_id,
+        "status": result.status,
+        "truncated": result.truncated,
+        "error_category": result.error_category,
+        "error_stage": result.error_stage,
+        "error": result.error,
+        "retryable": result.retryable,
+        "recovery_action": result.recovery_action,
+        "suggested_action": result.suggested_action,
+        "retry_events": [event.model_dump() for event in result.retry_events],
+        "references": [reference.model_dump() for reference in result.references],
+        "reference_count": result.reference_count,
+        "reference_status": result.reference_status,
+        "reference_quality": result.reference_quality,
+        "missing_reference_fields": result.missing_reference_fields,
+    }
+    if result.diagnostics is not None:
+        structured_content["diagnostics"] = result.diagnostics.model_dump()
+    if result.metrics is not None:
+        structured_content["metrics"] = result.metrics.model_dump()
+
+    suffix = ""
+    if result.status == "partial":
+        suffix = f"\n\n[截断] 回答未完整接收（{result.error_category}）。"
+    if output_mode == "references_first":
+        preview_budget = ANSWER_PREVIEW_MAX_CHARS - len(suffix)
+        output_limited = len(response) > preview_budget
+        if output_limited:
+            response = response[:preview_budget - 1] + "…"
+        structured_content["output_limited"] = output_limited
+
+    content = [TextContent(type="text", text=response + suffix)]
+    if reference_text:
+        content.append(TextContent(type="text", text=reference_text))
+    return CallToolResult(
+        content=content,
+        structuredContent=structured_content,
+        isError=result.status != "complete",
+    )
 
 
 class TokenRefreshRequest(BaseModel):

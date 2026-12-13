@@ -1,6 +1,8 @@
 import json
+import subprocess
 import sys
 from io import BytesIO, StringIO, TextIOWrapper
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +14,103 @@ from mcp.types import ErrorData
 
 import query_ima
 from query_ima import content_to_text, mcp_transport
+
+
+def test_self_test_runs_without_config_or_http(tmp_path):
+    # Both the IMA CLI and FastMCP could otherwise find this working-directory file.
+    (tmp_path / ".env").write_text("IMA_X_IMA_COOKIE=synthetic-unused\n", encoding="utf-8")
+    script = Path(query_ima.__file__).resolve()
+    runner = """
+import os
+import runpy
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import aiohttp
+import httpx
+
+
+def guard_io(event, args):
+    if event == "open" and isinstance(args[0], str) and Path(args[0]).name == ".env":
+        raise AssertionError("self-test tried to open dotenv")
+    if event in {"socket.connect", "socket.getaddrinfo", "socket.bind"}:
+        raise AssertionError("self-test attempted network I/O")
+
+
+read_env = type(os.environ).__getitem__
+
+
+def guard_env(environ, name):
+    if name.upper().startswith(("IMA_", "FASTMCP_")):
+        raise AssertionError("self-test tried to read configuration from the environment")
+    return read_env(environ, name)
+
+
+sys.addaudithook(guard_io)
+script = sys.argv[1]
+sys.path.insert(0, str(Path(script).parent))
+sys.argv = [script, "--self-test"]
+with (
+    patch.object(type(os.environ), "__getitem__", guard_env),
+    patch.object(aiohttp.ClientSession, "_request", side_effect=AssertionError("aiohttp")),
+    patch.object(httpx.AsyncClient, "send", side_effect=AssertionError("async httpx")),
+    patch.object(httpx.Client, "send", side_effect=AssertionError("sync httpx")),
+):
+    try:
+        runpy.run_path(script, run_name="__main__")
+    except SystemExit as exc:
+        assert exc.code == 0
+    else:
+        raise AssertionError("self-test did not exit")
+    assert "fastmcp" not in sys.modules
+    assert "src.config" not in sys.modules
+    aiohttp.ClientSession._request.assert_not_called()
+    httpx.AsyncClient.send.assert_not_called()
+    httpx.Client.send.assert_not_called()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", runner, str(script)],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "PYTHONIOENCODING": "utf-8"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == ""
+    lines = result.stdout.splitlines()
+    assert len(lines) == 9
+    assert all(line.startswith("PASS ") for line in lines[:-1])
+    assert lines[-1] == "Self-test: 8 passed, 0 failed"
+
+
+def test_self_test_reports_failure_and_continues(monkeypatch, capsys):
+    broken = AsyncMock(side_effect=query_ima._SelfTestFailure("synthetic failing case"))
+    monkeypatch.setattr(query_ima, "_self_test_sse_utf8", broken)
+    monkeypatch.setattr(sys, "argv", ["query_ima.py", "--self-test"])
+
+    with pytest.raises(SystemExit) as result:
+        query_ima.main()
+
+    assert result.value.code == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 9
+    assert lines[2] == "FAIL SSE split UTF-8: synthetic failing case"
+    assert lines[-2] == "PASS CLI JSON and exit codes"
+    assert lines[-1] == "Self-test: 7 passed, 1 failed"
+
+
+@pytest.mark.parametrize("argument", ["question", "--check-config", "--timeout=30"])
+def test_self_test_rejects_other_modes_and_query_arguments(monkeypatch, capsys, argument):
+    self_test = AsyncMock()
+    monkeypatch.setattr(query_ima, "_run_self_test", self_test)
+    monkeypatch.setattr(sys, "argv", ["query_ima.py", "--self-test", argument])
+    with pytest.raises(SystemExit) as result:
+        query_ima.main()
+    assert result.value.code == 2
+    assert "--self-test" in capsys.readouterr().err
+    self_test.assert_not_called()
 
 
 def test_content_to_text_joins_text_items_only():

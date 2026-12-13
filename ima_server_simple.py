@@ -9,21 +9,24 @@ import asyncio
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 from fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult
 from fastmcp.tools.tool import ToolResult
 from loguru import logger
 from pydantic import Field
 
 from src.config import config_manager, configured_knowledge_bases, get_config, get_app_config
 from src.ima_client import MAX_ASK_TIMEOUT, IMAAPIClient, current_query_request_id, query_logging
-from src.models import AnswerResult
+from src.models import (
+    ANSWER_PREVIEW_MAX_CHARS,
+    AnswerOutputMode,
+    AnswerResult,
+    answer_call_result,
+)
 
 AskTimeout = Annotated[float, Field(gt=0, le=MAX_ASK_TIMEOUT, strict=True)]
-AnswerOutputMode = Literal["full", "references_first"]
-ANSWER_PREVIEW_MAX_CHARS = 500
 
 # 配置详细的调试日志
 app_config = get_app_config()
@@ -111,14 +114,14 @@ def _validate_knowledge_base_id(knowledge_base_id: str) -> tuple[bool, str]:
 
 
 class AnswerToolResult(ToolResult):
-    """保留原有文本块，同时把问答终态传到 MCP 协议边界。"""
+    """Adapt the shared protocol result to FastMCP's tool return type."""
+
+    def __init__(self, result: CallToolResult):
+        super().__init__(content=result.content, structured_content=result.structuredContent)
+        self._result = result
 
     def to_mcp_result(self) -> CallToolResult:
-        return CallToolResult(
-            content=self.content,
-            structuredContent=self.structured_content,
-            isError=self.structured_content["status"] != "complete",
-        )
+        return self._result
 
 
 def _answer_tool_result(
@@ -127,43 +130,7 @@ def _answer_tool_result(
     output_mode: AnswerOutputMode,
     reference_text: str = "",
 ) -> AnswerToolResult:
-    structured_content = {
-        "ok": result.status == "complete",
-        "request_id": result.request_id,
-        "status": result.status,
-        "truncated": result.truncated,
-        "error_category": result.error_category,
-        "error_stage": result.error_stage,
-        "error": result.error,
-        "retryable": result.retryable,
-        "recovery_action": result.recovery_action,
-        "suggested_action": result.suggested_action,
-        "retry_events": [event.model_dump() for event in result.retry_events],
-        "references": [reference.model_dump() for reference in result.references],
-        "reference_count": result.reference_count,
-        "reference_status": result.reference_status,
-        "reference_quality": result.reference_quality,
-        "missing_reference_fields": result.missing_reference_fields,
-    }
-    if result.diagnostics is not None:
-        structured_content["diagnostics"] = result.diagnostics.model_dump()
-    if result.metrics is not None:
-        structured_content["metrics"] = result.metrics.model_dump()
-
-    suffix = ""
-    if result.status == "partial":
-        suffix = f"\n\n[截断] 回答未完整接收（{result.error_category}）。"
-    if output_mode == "references_first":
-        preview_budget = ANSWER_PREVIEW_MAX_CHARS - len(suffix)
-        output_limited = len(response) > preview_budget
-        if output_limited:
-            response = response[:preview_budget - 1] + "…"
-        structured_content["output_limited"] = output_limited
-
-    content = [TextContent(type="text", text=response + suffix)]
-    if reference_text:
-        content.append(TextContent(type="text", text=reference_text))
-    return AnswerToolResult(content=content, structured_content=structured_content)
+    return AnswerToolResult(answer_call_result(result, response, output_mode, reference_text))
 
 
 def _failed_answer(error: str, category: str, output_mode: AnswerOutputMode) -> AnswerToolResult:

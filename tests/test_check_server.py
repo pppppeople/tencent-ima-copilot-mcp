@@ -21,7 +21,7 @@ def isolate_probe(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("The probe must not query IMA, load its config or open sockets")
 
-    monkeypatch.setattr(query_ima, "MCP_URL", query_ima.DEFAULT_MCP_URL)
+    monkeypatch.delenv("IMA_MCP_URL", raising=False)
     monkeypatch.setattr(query_ima, "check_config", forbidden)
     monkeypatch.setattr(query_ima, "query", forbidden)
     monkeypatch.setattr(socket.socket, "connect", forbidden)
@@ -78,7 +78,7 @@ def test_check_server_initializes_and_lists_without_calling_tools(
     custom_url, monkeypatch, capsys, mock_http
 ):
     if custom_url:
-        monkeypatch.setattr(query_ima, "MCP_URL", custom_url)
+        monkeypatch.setenv("IMA_MCP_URL", custom_url)
     methods = []
 
     def respond(request):
@@ -127,7 +127,7 @@ def test_check_server_requires_both_tools(missing, monkeypatch, capsys, mock_htt
 def test_check_server_rejects_invalid_targets_before_http(
     url, monkeypatch, capsys, mock_http
 ):
-    monkeypatch.setattr(query_ima, "MCP_URL", url)
+    monkeypatch.setenv("IMA_MCP_URL", url)
 
     def respond(request):
         pytest.fail("An invalid probe URL must never reach HTTP")

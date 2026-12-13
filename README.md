@@ -267,6 +267,20 @@ ima-query --doctor --kb handbook
 两项均通过时退出码为 `0`，任一项失败时沿用单项检查的退出码 `1`。
 配置检查沿用只读校验，汇总仅包含状态。MCP 探测只初始化本地会话并列出工具，无法验证上游登录态或问答能力。
 
+### 离线内置自检
+
+```bash
+python query_ima.py --self-test
+ima-query --self-test
+```
+
+`--self-test` 单独使用。它用固定合成数据检查正常与异常 SSE、跨块 UTF-8、`AnswerResult` 三态、
+引用去重和缺失字段、错误分类与恢复建议、MCP `structuredContent` 与 `isError`、CLI JSON 与问答退出码。
+标准输出逐项显示 `PASS` 或 `FAIL` 并汇总。全部通过退出 `0`，任一检查失败退出 `1`。
+
+运行时无需认证变量或配置文件。自检不读取本地认证或 dotenv 配置，不连接 MCP 服务，也不发起 HTTP 请求。
+自检用于验证本地代码契约。服务连通性和配置字段可分别用 `--check-server` 和 `--check-config` 检查。
+
 ### 1. `ask`
 
 向腾讯 IMA 知识库询问任何问题

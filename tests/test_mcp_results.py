@@ -871,7 +871,7 @@ async def test_query_does_not_infer_success_or_failure_from_text_prefix(monkeypa
             assert kwargs["raise_on_error"] is False
             return result
 
-    monkeypatch.setattr(query_ima, "Client", FakeClient)
+    monkeypatch.setattr(query_ima, "_mcp_client", FakeClient)
     payload = await query_ima.query("test")
     assert payload["ok"] is True and payload["metrics"] is None
     assert payload["retry_events"] == []

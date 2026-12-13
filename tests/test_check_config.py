@@ -24,7 +24,7 @@ def isolated_config(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Configuration checks must not initialize clients or use the network")
 
-    for name in ("Client", "mcp_transport", "query"):
+    for name in ("_mcp_client", "mcp_transport", "query"):
         monkeypatch.setattr(query_ima, name, forbidden)
     monkeypatch.setattr(query_ima.httpx, "AsyncClient", forbidden)
     monkeypatch.setattr(query_ima.httpx, "Client", forbidden)

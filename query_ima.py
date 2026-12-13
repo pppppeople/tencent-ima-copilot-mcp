@@ -14,21 +14,46 @@ from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, AsyncIterator, TextIO
 from urllib.parse import urlsplit
 
+import aiohttp
 import httpx
-from fastmcp import Client
-from fastmcp.client.transports import StreamableHttpTransport
+from loguru import logger
 from mcp import McpError
+from mcp.types import CallToolResult
 
-from src.ima_client import MAX_ASK_TIMEOUT
-from src.models import audit_references
+from src.ima_client import (
+    MAX_ASK_TIMEOUT,
+    AuthenticationError,
+    IMAAPIClient,
+    StreamParseError,
+)
+from src.models import (
+    AnswerOutputMode,
+    IMAConfig,
+    IMAMessage,
+    answer_call_result,
+    audit_references,
+)
+
+if TYPE_CHECKING:
+    from fastmcp.client.transports import StreamableHttpTransport
 
 DEFAULT_MCP_URL = "http://127.0.0.1:8081/mcp"
-MCP_URL = os.environ.get("IMA_MCP_URL", DEFAULT_MCP_URL)
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 SERVER_CHECK_TIMEOUT = 3.0
+
+
+def _mcp_url() -> str:
+    return os.environ.get("IMA_MCP_URL", DEFAULT_MCP_URL)
+
+
+def _mcp_client(*args: Any, **kwargs: Any) -> Any:
+    # FastMCP loads dotenv settings on import. Keep it off offline CLI paths.
+    from fastmcp import Client
+
+    return Client(*args, **kwargs)
 
 
 def _read_local_config() -> tuple[dict[str, str | None], list[str]]:
@@ -144,6 +169,8 @@ def _direct_httpx_client_factory(
 def mcp_transport(url: str) -> str | StreamableHttpTransport:
     """Bypass system proxies only for loopback MCP endpoints."""
     if urlsplit(url).hostname in LOOPBACK_HOSTS:
+        from fastmcp.client.transports import StreamableHttpTransport
+
         return StreamableHttpTransport(
             url,
             httpx_client_factory=_direct_httpx_client_factory,
@@ -166,6 +193,8 @@ async def check_server(url: str) -> dict[str, Any]:
         result["error"] = "IMA_MCP_URL 必须是无认证信息的 HTTP(S) 回环地址"
         return result
 
+    from fastmcp.client.transports import StreamableHttpTransport
+
     transport = StreamableHttpTransport(
         str(endpoint),
         httpx_client_factory=partial(
@@ -173,7 +202,7 @@ async def check_server(url: str) -> dict[str, Any]:
         ),
     )
     try:
-        async with Client(transport) as client:
+        async with _mcp_client(transport) as client:
             tools = await client.list_tools()
     except Exception:
         result["error"] = "MCP 初始化或 tools/list 失败，请检查本地服务和 IMA_MCP_URL"
@@ -190,7 +219,7 @@ async def check_server(url: str) -> dict[str, Any]:
 def _run_server_check() -> dict[str, Any]:
     try:
         return asyncio.run(
-            asyncio.wait_for(check_server(MCP_URL), timeout=SERVER_CHECK_TIMEOUT)
+            asyncio.wait_for(check_server(_mcp_url()), timeout=SERVER_CHECK_TIMEOUT)
         )
     except asyncio.TimeoutError:
         return {
@@ -216,7 +245,7 @@ def content_to_text(result: Any, *, answer_only: bool = False) -> str:
 def _query_payload(
     question: str,
     *,
-    output_mode: Literal["full", "references_first"] = "full",
+    output_mode: AnswerOutputMode = "full",
     answer: str = "",
     structured: dict[str, Any] | None = None,
     is_error: bool = False,
@@ -296,7 +325,7 @@ async def query(
     question: str,
     knowledge_base_id: str | None = None,
     *,
-    output_mode: Literal["full", "references_first"] = "full",
+    output_mode: AnswerOutputMode = "full",
     timeout: float | None = None,
     answer_only: bool = False,
 ) -> dict[str, Any]:
@@ -309,14 +338,33 @@ async def query(
         params["output_mode"] = output_mode
     if timeout is not None:
         params["timeout"] = timeout
-    async with Client(mcp_transport(MCP_URL), timeout=180) as client:
+    async with _mcp_client(mcp_transport(_mcp_url()), timeout=180) as client:
         result = await client.call_tool(tool, params, raise_on_error=False)
+    return _query_result_payload(
+        question,
+        result,
+        getattr(result, "structured_content", None),
+        bool(getattr(result, "is_error", False)),
+        output_mode=output_mode,
+        answer_only=answer_only,
+    )
+
+
+def _query_result_payload(
+    question: str,
+    result: Any,
+    structured: dict[str, Any] | None,
+    is_error: bool,
+    *,
+    output_mode: AnswerOutputMode = "full",
+    answer_only: bool = False,
+) -> dict[str, Any]:
     return _query_payload(
         question,
         output_mode=output_mode,
         answer=content_to_text(result, answer_only=answer_only),
-        structured=getattr(result, "structured_content", None),
-        is_error=bool(getattr(result, "is_error", False)),
+        structured=structured,
+        is_error=is_error,
     )
 
 
@@ -324,7 +372,7 @@ async def compare_kbs(
     question: str,
     knowledge_base_ids: list[str],
     *,
-    output_mode: Literal["full", "references_first"] = "full",
+    output_mode: AnswerOutputMode = "full",
     timeout: float | None = None,
 ) -> dict[str, Any]:
     results = []
@@ -420,6 +468,289 @@ def _save_markdown(path: Path, payload: dict[str, Any]) -> None:
         temporary_path.unlink(missing_ok=True)
 
 
+def _write_query_json(
+    payload: dict[str, Any], *, output: TextIO | None = None, failure_code: int = 2,
+) -> int:
+    print(json.dumps(payload, ensure_ascii=False), file=output)
+    return 0 if payload["ok"] else failure_code
+
+
+def _write_query_exception(
+    question: str, diagnostic: dict[str, Any], *,
+    references_only: bool = False, output: TextIO | None = None,
+) -> int:
+    if references_only:
+        payload = _query_payload(question, structured=diagnostic)
+        if "http_status" in diagnostic:
+            payload["http_status"] = diagnostic["http_status"]
+        _references_only(payload)
+    else:
+        payload = {
+            "ok": False,
+            "question": question,
+            "answer": "",
+            "request_id": None,
+            "error_stage": None,
+            "reference_quality": "absent",
+            "missing_reference_fields": [],
+            **diagnostic,
+        }
+    return _write_query_json(payload, output=output, failure_code=1)
+
+
+_SELF_TEST_QUESTION = "合成问题"
+_SELF_TEST_TEXT = (
+    'data: {"Type":"blockMessage","Data":{"text_message":{"Text":"合成回答"}}}\n\n'
+).encode("utf-8")
+_SELF_TEST_BAD_FRAME = b"data: {broken}\n\n"
+_SELF_TEST_REFERENCE = b'data: {"type":"knowledgeBase","medias":[{"id":"ref-1"}]}\n\n'
+_SELF_TEST_STATES = (
+    ("complete", (_SELF_TEST_TEXT, _SELF_TEST_REFERENCE), False, None),
+    ("partial", (_SELF_TEST_TEXT, _SELF_TEST_BAD_FRAME), True, "parse"),
+    ("failed", (_SELF_TEST_BAD_FRAME,), False, "parse"),
+)
+
+
+class _SelfTestResponse:
+    headers = {"content-type": "text/event-stream"}
+
+    def __init__(self, chunks: tuple[bytes, ...]):
+        self.chunks = chunks
+        self.closed = False
+
+    @property
+    async def content(self) -> AsyncIterator[bytes]:
+        for chunk in self.chunks:
+            yield chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _SelfTestClient(IMAAPIClient):
+    """Supply fixed session and response data at the I/O boundaries."""
+
+    def __init__(self, chunks: tuple[bytes, ...]):
+        super().__init__(IMAConfig(
+            x_ima_cookie="", x_ima_bkn="", knowledge_base_id="self-test",
+            client_id="self-test", retry_count=0,
+        ))
+        self.response = _SelfTestResponse(chunks)
+
+    async def init_session(self, knowledge_base_id: str | None = None) -> str:
+        return "self-test"
+
+    async def _ask_question_once(
+        self, question: str, session_id: str | None, *, identify_session_expiry: bool = False,
+    ) -> AsyncIterator[IMAMessage]:
+        async for message in self._process_response(self.response, trace_id="self-test"):
+            yield message
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        raise RuntimeError("HTTP disabled in self-test")
+
+
+class _SelfTestFailure(Exception):
+    """Report a fixed description for an unmet expectation."""
+
+
+def _expect_self_test(condition: bool, description: str) -> None:
+    if not condition:
+        raise _SelfTestFailure(description)
+
+
+async def _self_test_sse_normal() -> None:
+    client = _SelfTestClient((
+        b": heartbeat\n\nevent: message\n" + _SELF_TEST_TEXT + b"data: [DONE]\n\n"
+        b'data: {"Text":"!"}',
+    ))
+    result = await client.ask_question_complete(_SELF_TEST_QUESTION)
+    _expect_self_test(
+        result.status == "complete"
+        and client._extract_text_content(result.messages) == "合成回答!"
+        and client.response.closed,
+        "expected complete text including the final frame and a closed response",
+    )
+
+
+async def _self_test_sse_malformed() -> None:
+    client = _SelfTestClient((_SELF_TEST_BAD_FRAME, _SELF_TEST_TEXT))
+    result = await client.ask_question_complete(_SELF_TEST_QUESTION)
+    expected = {
+        "frames_total": 2,
+        "frames_invalid": 1,
+        "last_event": "invalid_json",
+        "invalid_frames": [{"frame_index": 1, "reason": "invalid_json"}],
+    }
+    _expect_self_test(
+        result.status == "partial" and result.error_stage == "parse"
+        and result.diagnostics is not None and result.diagnostics.model_dump() == expected
+        and client._extract_text_content(result.messages) == "合成回答",
+        "expected invalid-frame diagnostics and text from the following frame",
+    )
+    result = await _SelfTestClient((_SELF_TEST_TEXT, b"data: \xff\n\n")).ask_question_complete(
+        _SELF_TEST_QUESTION
+    )
+    _expect_self_test(
+        result.status == "partial" and result.diagnostics is not None
+        and result.diagnostics.last_event == "invalid_utf8",
+        "expected invalid UTF-8 diagnostics with the earlier text preserved as partial",
+    )
+
+
+async def _self_test_sse_utf8() -> None:
+    split = _SELF_TEST_TEXT.index("合".encode("utf-8")) + 1
+    client = _SelfTestClient((_SELF_TEST_TEXT[:split], _SELF_TEST_TEXT[split:]))
+    result = await client.ask_question_complete(_SELF_TEST_QUESTION)
+    _expect_self_test(
+        result.status == "complete" and client._extract_text_content(result.messages) == "合成回答",
+        "expected one complete answer across a split UTF-8 character",
+    )
+
+
+async def _self_test_answer_states() -> None:
+    for status, chunks, truncated, category in _SELF_TEST_STATES:
+        result = await _SelfTestClient(chunks).ask_question_complete(_SELF_TEST_QUESTION)
+        _expect_self_test(
+            (result.status, result.truncated, result.error_category) == (status, truncated, category),
+            f"expected {status} with truncated={truncated} and error category {category}",
+        )
+
+
+async def _self_test_references() -> None:
+    files = [
+        {"id": "ref-1", "title": "First", "jumpUrl": "https://example.invalid/1"},
+        {"id": "ref-1", "title": "Duplicate"},
+        {"jump_url": "https://example.invalid/2"},
+        {"jumpUrl": "https://example.invalid/2"},
+        {"title": "Title only"}, {"title": "Title only"}, {"title": " "},
+    ]
+    frame = {"Type": "fileList", "Data": {"file_list": {"files": files}}}
+    data = f"data: {json.dumps(frame)}\n\n".encode("utf-8")
+    result = await _SelfTestClient((_SELF_TEST_TEXT, data)).ask_question_complete(_SELF_TEST_QUESTION)
+    expected = [
+        {"title": "First", "source_id": "ref-1", "url": "https://example.invalid/1", "order": 1},
+        {"title": None, "source_id": None, "url": "https://example.invalid/2", "order": 2},
+        {"title": "Title only", "source_id": None, "url": None, "order": 3},
+    ]
+    _expect_self_test(
+        [reference.model_dump() for reference in result.references] == expected
+        and result.reference_count == 3 and result.reference_status == "present"
+        and result.reference_quality == "incomplete"
+        and result.missing_reference_fields == ["title", "source_id", "url"],
+        "expected first-seen references with stable order and explicit missing fields",
+    )
+
+
+async def _self_test_recovery() -> None:
+    cases = (
+        (AuthenticationError(), "authentication", False, "reauthenticate_manually"),
+        (asyncio.TimeoutError(), "timeout", True, "retry_once_after_backoff"),
+        (aiohttp.ClientPayloadError(), "payload", True, "retry_once_after_backoff"),
+        (aiohttp.ClientConnectionError(), "network", True, "retry_once_after_backoff"),
+        (StreamParseError("synthetic"), "parse", False, "inspect_parse_diagnostics"),
+    )
+    for exc, category, retryable, action in cases:
+        result = _SelfTestClient(())._interrupted_result([], exc, "stream")
+        _expect_self_test(
+            (result.error_category, result.retryable, result.recovery_action)
+            == (category, retryable, action) and bool(result.suggested_action),
+            f"expected {category} with recovery action {action}",
+        )
+    result = await _SelfTestClient((_SELF_TEST_TEXT, _SELF_TEST_BAD_FRAME)).ask_question_complete(
+        _SELF_TEST_QUESTION
+    )
+    _expect_self_test(
+        result.recovery_action == "review_partial" and not result.retryable
+        and bool(result.suggested_action),
+        "expected partial answer to require review",
+    )
+
+
+async def _self_test_mcp_replay() -> AsyncIterator[tuple[str, bool, str | None, str]]:
+    for status, chunks, truncated, category in _SELF_TEST_STATES:
+        client = _SelfTestClient(chunks)
+        result = await client.ask_question_complete(_SELF_TEST_QUESTION)
+        text = result.error if status == "failed" else client._extract_text_content(result.messages)
+        wire = answer_call_result(result, text or "", "full").model_dump_json(by_alias=True)
+        yield status, truncated, category, wire
+
+
+async def _self_test_mcp() -> None:
+    async for status, truncated, category, wire in _self_test_mcp_replay():
+        raw = json.loads(wire)
+        structured = raw["structuredContent"]
+        ok = status == "complete"
+        references = [{"title": None, "source_id": "ref-1", "url": None, "order": 1}] if ok else []
+        _expect_self_test(
+            raw["isError"] is (not ok) and structured["ok"] is ok
+            and structured["status"] == status and structured["truncated"] is truncated
+            and structured["error_category"] == category
+            and ("diagnostics" in structured) is (not ok)
+            and structured["references"] == references,
+            f"expected MCP structuredContent and isError for {status}",
+        )
+
+
+async def _self_test_cli() -> None:
+    expected_text = {
+        "complete": "合成回答",
+        "partial": "合成回答\n\n[截断] 回答未完整接收（parse）。",
+        "failed": "未收到完整有效回答",
+    }
+    async for status, truncated, category, wire in _self_test_mcp_replay():
+        mcp_result = CallToolResult.model_validate_json(wire)
+        payload = _query_result_payload(
+            _SELF_TEST_QUESTION, mcp_result, mcp_result.structuredContent, mcp_result.isError,
+        )
+        output = StringIO()
+        code = _write_query_json(payload, output=output)
+        rendered = json.loads(output.getvalue())
+        ok = status == "complete"
+        _expect_self_test(
+            code == (0 if ok else 2) and rendered["ok"] is ok
+            and rendered["status"] == status and rendered["truncated"] is truncated
+            and rendered["error_category"] == category
+            and rendered["question"] == _SELF_TEST_QUESTION
+            and rendered["answer"] == expected_text[status],
+            f"expected CLI JSON and query exit code for {status}",
+        )
+    output = StringIO()
+    diagnostic = _exception_diagnostic(httpx.ConnectError("synthetic transport failure"))
+    code = _write_query_exception(_SELF_TEST_QUESTION, diagnostic, output=output)
+    rendered = json.loads(output.getvalue())
+    _expect_self_test(
+        code == 1 and rendered["ok"] is False
+        and rendered["error_category"] == "network" and rendered["error"] == "network",
+        "expected safe CLI JSON and exit code 1 for a transport exception",
+    )
+
+
+async def _run_self_test() -> int:
+    checks = (
+        ("SSE normal", _self_test_sse_normal),
+        ("SSE malformed", _self_test_sse_malformed),
+        ("SSE split UTF-8", _self_test_sse_utf8),
+        ("AnswerResult states", _self_test_answer_states),
+        ("Reference deduplication and missing fields", _self_test_references),
+        ("Error categories and recovery advice", _self_test_recovery),
+        ("MCP structuredContent and isError", _self_test_mcp),
+        ("CLI JSON and exit codes", _self_test_cli),
+    )
+    failed = 0
+    for name, check in checks:
+        try:
+            await check()
+        except Exception as exc:
+            failed += 1
+            detail = str(exc) if isinstance(exc, _SelfTestFailure) else type(exc).__name__
+            print(f"FAIL {name}: {detail}")
+        else:
+            print(f"PASS {name}")
+    print(f"Self-test: {len(checks) - failed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Query IMA MCP")
     parser.add_argument("question", nargs="?", help="Question to ask IMA (use - to read stdin)")
@@ -470,7 +801,24 @@ def main() -> None:
         action="store_true",
         help="List locally configured knowledge bases without HTTP requests",
     )
+    checks.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline checks against synthetic data without loading configuration",
+    )
     args = parser.parse_args()
+
+    if args.self_test:
+        if any(value is not None for value in (
+            args.question, args.kb, args.compare_kbs, args.timeout, args.save_md,
+        )):
+            parser.error("--self-test 必须单独使用")
+        # Synthetic negative cases intentionally trigger parser warnings.
+        logger.disable("src.ima_client")
+        try:
+            sys.exit(asyncio.run(_run_self_test()))
+        finally:
+            logger.enable("src.ima_client")
 
     if args.answer_only and (args.compare_kbs is not None or args.save_md is not None):
         parser.error("--answer-only 不能和 --compare-kbs 或 --save-md 一起使用")
@@ -515,7 +863,9 @@ def main() -> None:
         print(json.dumps(payload, ensure_ascii=False))
         sys.exit(0 if payload["ok"] else 1)
     if args.question is None:
-        parser.error("必须提供 question，或使用 --list-kbs、--check-config、--check-server 或 --doctor")
+        parser.error(
+            "必须提供 question，或使用 --list-kbs、--check-config、--check-server、--doctor 或 --self-test"
+        )
     if args.question == "-":
         try:
             args.question = sys.stdin.read()
@@ -568,7 +918,7 @@ def main() -> None:
             sys.exit(0)
         if args.references_only:
             payload = _references_only(payload)
-        print(json.dumps(payload, ensure_ascii=False))
+        exit_code = _write_query_json(payload)
         if args.save_md is not None:
             try:
                 _save_markdown(args.save_md, payload)
@@ -576,34 +926,15 @@ def main() -> None:
                 diagnostic = _exception_diagnostic(exc)
                 print(f"Markdown 导出失败：{diagnostic['error']}", file=sys.stderr)
                 sys.exit(1)
-        sys.exit(0 if payload["ok"] else 2)
+        sys.exit(exit_code)
     except Exception as exc:
         diagnostic = _exception_diagnostic(exc)
         if args.answer_only:
             print(f"问答调用异常：{diagnostic['error']}", file=sys.stderr)
             sys.exit(1)
-        if args.references_only:
-            payload = _query_payload(args.question, structured=diagnostic)
-            if "http_status" in diagnostic:
-                payload["http_status"] = diagnostic["http_status"]
-            print(json.dumps(_references_only(payload), ensure_ascii=False))
-            sys.exit(1)
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "question": args.question,
-                    "answer": "",
-                    "request_id": None,
-                    "error_stage": None,
-                    "reference_quality": "absent",
-                    "missing_reference_fields": [],
-                    **diagnostic,
-                },
-                ensure_ascii=False,
-            )
+        sys.exit(
+            _write_query_exception(args.question, diagnostic, references_only=args.references_only)
         )
-        sys.exit(1)
 
 
 if __name__ == "__main__":

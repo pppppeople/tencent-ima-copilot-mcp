@@ -8,8 +8,6 @@ __version__ = "0.1.0"
 __author__ = "IMA MCP Team"
 __description__ = "MCP server for Tencent IMA Copilot functionality"
 
-from .config import get_config, get_app_config
-
 __all__ = [
     "get_config",
     "get_app_config",
@@ -17,3 +15,12 @@ __all__ = [
     "__author__",
     "__description__"
 ]
+
+
+def __getattr__(name: str):
+    # Importing parser and protocol models must not load environment settings.
+    if name in {"get_config", "get_app_config"}:
+        from . import config
+
+        return getattr(config, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

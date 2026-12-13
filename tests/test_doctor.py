@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 
 import pytest
+from fastmcp import Client
 
 import query_ima
 
@@ -27,7 +28,6 @@ def diagnostic_inputs(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     monkeypatch.setenv("IMA_ENV_FILE", str(path))
-    monkeypatch.setattr(query_ima, "MCP_URL", query_ima.DEFAULT_MCP_URL)
 
     def forbidden(*args, **kwargs):
         pytest.fail("Diagnostics must not ask IMA or open real connections")
@@ -37,10 +37,10 @@ def diagnostic_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", forbidden)
     monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
 
-    client_factory = create_autospec(query_ima.Client)
+    client_factory = create_autospec(Client)
     client = client_factory.return_value
     client.__aenter__.return_value = client
-    monkeypatch.setattr(query_ima, "Client", client_factory)
+    monkeypatch.setattr(query_ima, "_mcp_client", client_factory)
     return path, client
 
 
