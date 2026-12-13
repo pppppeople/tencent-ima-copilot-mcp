@@ -507,8 +507,12 @@ async def test_sse_control_fields_and_done_keep_answer_complete(client, monkeypa
     result = await client.ask_question_complete("test")
     assert result.status == "complete" and not result.truncated
     assert result.diagnostics is None
-    assert result.model_dump(include={"references", "reference_count", "reference_status"}) == {
+    assert result.model_dump(include={
+        "references", "reference_count", "reference_status",
+        "reference_quality", "missing_reference_fields",
+    }) == {
         "references": [], "reference_count": 0, "reference_status": "absent",
+        "reference_quality": "absent", "missing_reference_fields": [],
     }
     assert client._extract_text_content(result.messages) == "ok"
     assert response.iterations == 1 and response.json_reads == 0 and post.await_count == 1
@@ -952,8 +956,9 @@ async def test_normalized_references_preserve_order_and_missing_fields(client, m
         {"id": "b", "type": 1, "title": "  乙  ", "jump_url": "https://example.test/b"},
         {"id": "a", "title": "甲"},
         {"id": "b", "title": "重复乙", "jump_url": "https://example.test/changed"},
+        {"id": "a", "title": "后续重复甲", "jump_url": "https://example.test/a"},
         {"title": "只有标题"}, {"title": "只有标题"},
-        {"id": "只有标识"},
+        {"id": "只有标识", "title": "  "},
         {"jump_url": "https://example.test/link"},
         {"jump_url": "https://example.test/link", "title": "重复链接"},
         {"title": "  ", "id": "", "jump_url": " "}, {},
@@ -978,6 +983,9 @@ async def test_normalized_references_preserve_order_and_missing_fields(client, m
         {"title": "甲", "source_id": "c", "url": None, "order": 6},
     ]
     assert result.reference_count == 6 and result.reference_status == "present"
+    assert result.model_dump(include={"reference_quality", "missing_reference_fields"}) == {
+        "reference_quality": "incomplete", "missing_reference_fields": ["title", "source_id", "url"],
+    }
     # 旧消息保持全部条目，不因规范化而改写或删除。
     knowledge = [msg for msg in result.messages if isinstance(msg, KnowledgeBaseMessage)]
     assert len(knowledge[0].medias) == len(files)
@@ -1007,6 +1015,7 @@ async def test_references_survive_every_terminal_status(client, monkeypatch, out
         {"title": "来源", "source_id": "ref", "url": "https://example.test/ref", "order": 1},
     ]
     assert result.reference_count == 1 and result.reference_status == "present"
+    assert result.reference_quality == "complete" and result.missing_reference_fields == []
     assert any(isinstance(msg, KnowledgeBaseMessage) for msg in result.messages)
 
 

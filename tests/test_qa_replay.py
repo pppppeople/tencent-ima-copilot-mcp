@@ -237,6 +237,8 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
         request_id = answer.request_id
         assert re.fullmatch(r"[0-9a-f]{24}", request_id)
         assert payload["request_id"] == request_id
+        assert payload["reference_quality"] == "complete"
+        assert payload["missing_reference_fields"] == []
 
         phases = {
             "🔄 开始刷新 Token": 1,
@@ -274,6 +276,8 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
             ],
             "reference_count": 1,
             "reference_status": "present",
+            "reference_quality": "complete",
+            "missing_reference_fields": [],
             "metrics": {
                 "queue_ms": 0,
                 "total_ms": 13_875,

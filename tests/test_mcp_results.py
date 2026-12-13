@@ -218,6 +218,7 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, mode, se
         "error_stage": None,
         "retryable": False, "recovery_action": None, "suggested_action": None,
         "references": [{"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1}],
+        "reference_quality": "incomplete", "missing_reference_fields": ["url"],
         "metrics": None,
     }
     if mode == "--references-first":
@@ -317,6 +318,8 @@ def test_cli_references_only_matches_references_first(
     assert [ref["order"] for ref in sources["references"]] == list(range(1, len(expected_ids) + 1))
     assert sources["reference_count"] == len(expected_ids)
     assert sources["reference_status"] == ("present" if expected_ids else "absent")
+    assert sources["reference_quality"] == ("incomplete" if expected_ids else "absent")
+    assert sources["missing_reference_fields"] == (["url"] if expected_ids else [])
     assert sources["status"] == status
     assert sources["truncated"] is (status == "partial")
 
@@ -366,6 +369,8 @@ def test_cli_transport_exception_preserves_exit_code(offline_server, monkeypatch
         assert payload["truncated"] is False
         assert payload["reference_status"] == "absent"
         assert payload["reference_count"] == 0
+        assert payload["reference_quality"] == "absent"
+        assert payload["missing_reference_fields"] == []
         assert payload["references"] == []
         assert "answer" not in payload
     else:
@@ -375,6 +380,7 @@ def test_cli_transport_exception_preserves_exit_code(offline_server, monkeypatch
             "request_id": None,
             "error_stage": None, "error": "ConnectionError",
             "error_category": "ConnectionError",
+            "reference_quality": "absent", "missing_reference_fields": [],
         }
 
 
@@ -540,6 +546,8 @@ async def test_mcp_protocol_preserves_completeness_and_text(
             for order, source_id in enumerate(expected_ids, 1)
         ],
         "reference_count": len(expected_ids), "reference_status": reference_status,
+        "reference_quality": "incomplete" if expected_ids else "absent",
+        "missing_reference_fields": ["url"] if expected_ids else [],
     }
     if status == "complete":
         expected_text = ["第一行\n\n第二行。"]
@@ -583,6 +591,8 @@ async def test_validation_errors_use_mcp_error_flag(server, params):
     assert result.structured_content["references"] == []
     assert result.structured_content["reference_count"] == 0
     assert result.structured_content["reference_status"] == "absent"
+    assert result.structured_content["reference_quality"] == "absent"
+    assert result.structured_content["missing_reference_fields"] == []
 
 
 async def test_configuration_error_includes_recovery_advice(server):
@@ -846,11 +856,13 @@ async def test_query_does_not_infer_success_or_failure_from_text_prefix(monkeypa
     monkeypatch.setattr(query_ima, "Client", FakeClient)
     payload = await query_ima.query("test")
     assert payload["ok"] is True and payload["metrics"] is None
+    assert payload["reference_quality"] == "absent" and payload["missing_reference_fields"] == []
     for structured in (None, {"status": "failed", "error_category": "network"}):
         result.structured_content = structured
         payload = await query_ima.query("test")
         assert payload["ok"] is False and payload["status"] == "failed"
         assert payload["references"] == []
+        assert payload["reference_quality"] == "absent" and payload["missing_reference_fields"] == []
         assert payload["error_stage"] is None
         assert payload["retryable"] is False
         assert payload["recovery_action"] is None and payload["suggested_action"] is None

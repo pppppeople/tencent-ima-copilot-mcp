@@ -317,6 +317,7 @@ knowledge_base_id: "7305806844290061"
 - `ask_question_complete()` 返回 `AnswerResult`（原先为消息列表）：`status` 为 `complete` / `partial` / `failed`，另含 `messages`、`references`、`truncated`、`error_category`、`error_stage`、`error`。旧文本/参考资料提取函数继续接收 `result.messages`；需要可追溯来源时读取 `result.references`。
 - `references` 是规范化引用列表，每项含 `title`（标题）、`source_id`（原始 media ID）、`url`（原始 `jump_url`，SSE 也支持 `jumpUrl`）、`order`（从 1 开始的首次出现顺序）。缺失或空白字段为 `null`，无来源字段的空条目不输出；不生成标题、标识或链接。按非空 ID 优先、否则链接、再否则标题去重，保留首次条目的字段，不合并不同 ID 的同名来源；顺序与上游 `index` 无关。三种状态均保留已解析引用，包括只有引用的失败及无文本重试前的引用；重试后的回答不拼接先前回答。旧 `messages` 及格式化参考资料不去重、不改写。
 - 每条回答的 `AnswerResult` 和 MCP `structuredContent` 都提供 `reference_count` 和 `reference_status`。计数为最终规范化 `references` 的长度，有引用为 `present`，空列表为 `absent`（计数为 `0`）。引用状态与 `complete` / `partial` / `failed` 独立，只有引用而无有效正文的结果仍为 `failed`。引用数量不能用于判断回答可信度。`absent` 仅表示本次结果未返回可用引用，不能据此推断知识库没有相关资料或回答错误。
+- `AnswerResult`、MCP `structuredContent` 和 CLI 问答 JSON 均提供 `reference_quality` 和 `missing_reference_fields`。最终规范化的引用中，`title`、`source_id`、`url` 都非空时为 `complete`。任一条在这些字段中含缺失值、空字符串或纯空白时为 `incomplete`，缺失字段按上述顺序汇总，每个字段最多出现一次。无引用时为 `absent`，与 `complete` 一样返回空缺失清单。`order` 是本地生成的顺序号。完整性仅反映字段是否齐全，不验证来源、链接可访问性或回答可信度。旧服务缺少审计字段时，CLI 从收到的 `references` 计算，有无结构化问答状态仍按原规则判断。
 - `complete` 表示正常读到 EOF、收到有效回答文本且无 API 错误码；完整回答与参考资料的格式保持不变。当前兼容协议不强制要求 `[DONE]`，所以无法识别未报告传输错误的服务端提前 EOF。
 - 超时、载荷错误、网络断开、坏帧等发生后，已有文本返回 `partial`，`truncated=true`，文本明确附加“截断”提示并保留错误类别；没有可用文本则为 `failed`。部分回答不自动重发或拼接另一请求的回答。
 - SSE 解析异常按单条 HTTP 响应生成 `diagnostics`，写入服务日志。由该异常结束的问答也在 `AnswerResult` 和 MCP `structuredContent` 中提供摘要。`frames_total` 是已尝试解析的数据帧数，包含有效但不产生文本的帧，排除空行、注释、控制字段、空 `data:` 和 `[DONE]`。`frames_invalid` 是其中解析失败的帧数。`last_event` 是最近一次解析异常的固定分类，取值为 `invalid_json`、`invalid_frame` 或 `invalid_utf8`。UTF-8 解码失败的位置无法可靠划分为数据帧，因此只更新异常分类。摘要只包含这三个字段，无问题、回答、原始帧、Cookie、认证头或异常原文。检测到解析异常时，诊断摘要写入服务日志。正常回答仍返回 `complete`，MCP 省略 `diagnostics`。
@@ -368,7 +369,7 @@ ima-query "总结知识库内容" --kb kb-example --references-only
 # 也可使用 python query_ima.py "总结知识库内容" --references-only
 ```
 
-JSON 保留 `status`、`truncated`、`reference_count`、`reference_status` 等状态字段，省略 `answer` 和预览字段 `output_limited`。引用沿用 `--references-first` 的结构、去重和顺序，空列表明确标记 `reference_status: "absent"`、`reference_count: 0`。退出码仍取决于问答结果，有无引用不改变退出码。
+JSON 保留 `status`、`truncated`、`reference_count`、`reference_status`、`reference_quality` 和 `missing_reference_fields` 等状态字段，省略 `answer` 和预览字段 `output_limited`。引用沿用 `--references-first` 的结构、去重和顺序，空列表明确标记 `reference_status: "absent"`、`reference_count: 0`。退出码仍取决于问答结果，有无引用不改变退出码。
 
 此模式适用于单次问答，可搭配 `--kb`、`--timeout` 或从标准输入读取问题。与 `--answer-only`、`--references-first`、`--save-md`、`--compare-kbs`、`--check-config`、`--check-server`、`--doctor` 或 `--list-kbs` 同用时以退出码 `2` 拒绝。MCP 工具不支持纯引用模式，CLI 使用现有的 `references_first` 获取结构化引用。
 

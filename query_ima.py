@@ -23,6 +23,7 @@ from fastmcp.client.transports import StreamableHttpTransport
 from mcp import McpError
 
 from src.ima_client import MAX_ASK_TIMEOUT
+from src.models import audit_references
 
 DEFAULT_MCP_URL = "http://127.0.0.1:8081/mcp"
 MCP_URL = os.environ.get("IMA_MCP_URL", DEFAULT_MCP_URL)
@@ -227,6 +228,13 @@ def _query_payload(
         and structured.get("ok") is True
         and not is_error
     )
+    references = structured.get("references", [])
+    if "reference_quality" in structured and "missing_reference_fields" in structured:
+        reference_quality = structured["reference_quality"]
+        missing_reference_fields = structured["missing_reference_fields"]
+    else:
+        reference_quality, missing_reference_fields = audit_references(references or [])
+
     payload = {
         "ok": ok, "question": question, "answer": answer,
         "request_id": structured.get("request_id"),
@@ -236,7 +244,9 @@ def _query_payload(
         "retryable": structured.get("retryable") is True,
         "recovery_action": structured.get("recovery_action"),
         "suggested_action": structured.get("suggested_action"),
-        "references": structured.get("references", []),
+        "references": references,
+        "reference_quality": reference_quality,
+        "missing_reference_fields": missing_reference_fields,
         "metrics": structured.get("metrics"),
     }
     if not ok:
@@ -585,6 +595,8 @@ def main() -> None:
                     "answer": "",
                     "request_id": None,
                     "error_stage": None,
+                    "reference_quality": "absent",
+                    "missing_reference_fields": [],
                     **diagnostic,
                 },
                 ensure_ascii=False,

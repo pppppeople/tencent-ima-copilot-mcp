@@ -1,9 +1,10 @@
 """
 数据模型定义
 """
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Literal, NamedTuple, Optional
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Union
 
 from pydantic import (
     BaseModel,
@@ -91,6 +92,29 @@ class AnswerReference(BaseModel):
     source_id: Optional[str] = None
     url: Optional[str] = None
     order: int = Field(ge=1)
+
+
+ReferenceQuality = Literal["complete", "incomplete", "absent"]
+_REFERENCE_SOURCE_FIELDS = ("title", "source_id", "url")
+
+
+def audit_references(
+    references: Sequence[Union[AnswerReference, Mapping[str, object]]],
+) -> tuple[ReferenceQuality, list[str]]:
+    """Check source metadata in normalized references or their JSON form."""
+    if not references:
+        return "absent", []
+
+    missing = set()
+    for reference in references:
+        fields = reference.model_dump() if isinstance(reference, AnswerReference) else reference
+        for field in _REFERENCE_SOURCE_FIELDS:
+            value = fields.get(field)
+            if not isinstance(value, str) or not value.strip():
+                missing.add(field)
+    return ("incomplete" if missing else "complete"), [
+        field for field in _REFERENCE_SOURCE_FIELDS if field in missing
+    ]
 
 
 def normalize_references(messages: List[IMAMessage]) -> List[AnswerReference]:
@@ -228,6 +252,16 @@ class AnswerResult(BaseModel):
     @property
     def reference_status(self) -> Literal["present", "absent"]:
         return "present" if self.references else "absent"
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def reference_quality(self) -> ReferenceQuality:
+        return audit_references(self.references)[0]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def missing_reference_fields(self) -> list[str]:
+        return audit_references(self.references)[1]
 
     @model_validator(mode="after")
     def collect_references(self) -> "AnswerResult":

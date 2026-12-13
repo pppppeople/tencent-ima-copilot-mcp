@@ -56,6 +56,29 @@ def test_remote_mcp_transport_preserves_default_proxy_behavior():
     assert mcp_transport(url) == url
 
 
+@pytest.mark.parametrize("mode", ["full", "references_first"])
+def test_query_payload_audits_legacy_references_without_rewriting_them(mode):
+    references = [
+        {"title": "旧资料甲", "source_id": "first", "url": "  ", "order": 1},
+        {"url": "https://example.test/second", "order": 2},
+    ]
+    payload = query_ima._query_payload("test", output_mode=mode, structured={
+        "ok": True, "status": "complete", "references": references,
+        "reference_count": 2, "reference_status": "present",
+    })
+    assert payload["ok"] is True
+    assert payload["references"] == [
+        {"title": "旧资料甲", "source_id": "first", "url": "  ", "order": 1},
+        {"url": "https://example.test/second", "order": 2},
+    ]
+    assert payload["reference_quality"] == "incomplete"
+    assert payload["missing_reference_fields"] == ["title", "source_id", "url"]
+    if mode == "references_first":
+        assert payload["reference_count"] == 2 and payload["reference_status"] == "present"
+    else:
+        assert "reference_count" not in payload and "reference_status" not in payload
+
+
 QUERY_EXCEPTION_CASES = pytest.mark.parametrize(
     "category, status, make_error",
     [
@@ -105,6 +128,8 @@ def test_cli_query_exception_omits_credentials(
         assert payload["error_category"] == category
         assert payload["error"] == summary
         assert payload.get("http_status") == status
+        assert payload["reference_quality"] == "absent"
+        assert payload["missing_reference_fields"] == []
         if mode == ["--references-only"]:
             assert payload["references"] == []
             assert "answer" not in payload
@@ -135,6 +160,8 @@ def test_cli_compare_exception_omits_credentials(
     (result,) = payload["results"]
     assert result["knowledge_base_id"] == "kb-a"
     assert result["error_category"] == category
+    assert result["reference_quality"] == "absent"
+    assert result["missing_reference_fields"] == []
     summary = category if status is None else f"{category} (HTTP {status})"
     assert result["error"] == summary
 

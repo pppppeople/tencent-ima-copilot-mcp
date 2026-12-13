@@ -141,6 +141,8 @@ def _answer_tool_result(
         "references": [reference.model_dump() for reference in result.references],
         "reference_count": result.reference_count,
         "reference_status": result.reference_status,
+        "reference_quality": result.reference_quality,
+        "missing_reference_fields": result.missing_reference_fields,
     }
     if result.diagnostics is not None:
         structured_content["diagnostics"] = result.diagnostics.model_dump()
