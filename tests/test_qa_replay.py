@@ -155,7 +155,7 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
             )
         )
         frames = (
-            [{"Code": 3, "Msg": "synthetic busy"}]
+            [{"Code": 3, "Msg": "synthetic private SSE payload"}]
             if number < 3
             else [
                 {
@@ -239,6 +239,12 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
         assert payload["request_id"] == request_id
         assert payload["reference_quality"] == "complete"
         assert payload["missing_reference_fields"] == []
+        retry_events = [
+            {"attempt": 2, "error_category": "api", "delay_ms": 4500},
+            {"attempt": 3, "error_category": "api", "delay_ms": 8500},
+        ]
+        assert answer.model_dump()["retry_events"] == payload["retry_events"] == retry_events
+        assert answer.metrics.retry_count == payload["metrics"]["retry_count"] == len(retry_events)
 
         phases = {
             "🔄 开始刷新 Token": 1,
@@ -266,6 +272,7 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
             "retryable": False,
             "recovery_action": None,
             "suggested_action": None,
+            "retry_events": retry_events,
             "references": [
                 {
                     "title": "合成来源",
@@ -285,6 +292,10 @@ async def test_http_qa_replay_reaches_mcp_after_backoff(
                 "retry_count": 2,
             },
         }
+        for response in (result.structured_content, payload):
+            serialized = json.dumps(response)
+            for private_value in ("replay-refresh", "replay-access", "replay-bkn", "synthetic private SSE payload"):
+                assert private_value not in serialized
         assert [item.text for item in result.content] == [
             "合成回答",
             "### 📚 参考资料\n\n1. **合成来源**\n\n",

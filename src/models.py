@@ -162,6 +162,19 @@ class QueryMetrics(BaseModel):
     retry_count: int
 
 
+RetryErrorCategory = Literal[
+    "authentication", "timeout", "payload", "network", "parse", "response", "api"
+]
+
+
+class RetryEvent(BaseModel):
+    """触发一次实际问答重试的分类及退避时间。"""
+
+    attempt: int = Field(ge=2)
+    error_category: RetryErrorCategory
+    delay_ms: int = Field(ge=0)
+
+
 class _RecoveryAdvice(NamedTuple):
     retryable: bool
     recovery_action: Optional[str]
@@ -220,6 +233,7 @@ class AnswerResult(BaseModel):
     error: Optional[str] = None
     diagnostics: Optional[SSEParseDiagnostics] = None
     metrics: Optional[QueryMetrics] = None
+    retry_events: List[RetryEvent] = Field(default_factory=list)
 
     @property
     def _recovery_advice(self) -> _RecoveryAdvice:

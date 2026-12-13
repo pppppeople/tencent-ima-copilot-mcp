@@ -23,6 +23,7 @@ from src.models import (
     MediaInfo,
     MessageType,
     QueryMetrics,
+    RetryEvent,
     SSEParseDiagnostics,
     TextMessage,
 )
@@ -193,6 +194,8 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, mode, se
     monkeypatch.setenv("IMA_KNOWLEDGE_BASE_IDS", "test-kb")
     monkeypatch.setenv("IMA_KB_ALIASES", "handbook=test-kb")
     parsed = answer()
+    parsed.metrics = QueryMetrics(queue_ms=0, total_ms=1050, first_text_ms=1040, retry_count=1)
+    parsed.retry_events = [RetryEvent(attempt=2, error_category="network", delay_ms=1000)]
     ask = AsyncMock(return_value=parsed)
     monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", ask)
     args = ["ima-query", "test", "--kb", selected_kb]
@@ -219,7 +222,8 @@ def test_cli_output_mode(offline_server, monkeypatch, capsys, tmp_path, mode, se
         "retryable": False, "recovery_action": None, "suggested_action": None,
         "references": [{"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1}],
         "reference_quality": "incomplete", "missing_reference_fields": ["url"],
-        "metrics": None,
+        "metrics": parsed.metrics.model_dump(),
+        "retry_events": [{"attempt": 2, "error_category": "network", "delay_ms": 1000}],
     }
     if mode == "--references-first":
         expected.update(output_limited=False, reference_count=1, reference_status="present")
@@ -541,6 +545,7 @@ async def test_mcp_protocol_preserves_completeness_and_text(
         "retryable": False,
         "recovery_action": {"complete": None, "partial": "review_partial", "failed": "inspect_response"}[status],
         "suggested_action": parsed.suggested_action,
+        "retry_events": [],
         "references": [
             {"title": "合成资料", "source_id": source_id, "url": None, "order": order}
             for order, source_id in enumerate(expected_ids, 1)
@@ -814,7 +819,7 @@ async def test_mcp_rejects_invalid_budget(server, tool, params, invalid_timeout)
 async def test_query_reads_real_mcp_structured_result(server, monkeypatch, status, category):
     parsed = answer(status, category, with_text=status != "failed")
     parsed.metrics = QueryMetrics(
-        queue_ms=8, total_ms=40, first_text_ms=None if status == "failed" else 23, retry_count=1,
+        queue_ms=8, total_ms=40, first_text_ms=None if status == "failed" else 23, retry_count=0,
     )
     monkeypatch.setattr(server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
     monkeypatch.setattr(query_ima, "mcp_transport", lambda url: server.mcp)
@@ -824,6 +829,7 @@ async def test_query_reads_real_mcp_structured_result(server, monkeypatch, statu
     assert payload["truncated"] is (status == "partial")
     assert payload["error_category"] == category
     assert payload["metrics"] == parsed.metrics.model_dump()
+    assert payload["retry_events"] == []
     assert payload["references"] == [
         {"title": "合成资料", "source_id": "test-ref", "url": None, "order": 1},
     ]
@@ -856,6 +862,7 @@ async def test_query_does_not_infer_success_or_failure_from_text_prefix(monkeypa
     monkeypatch.setattr(query_ima, "Client", FakeClient)
     payload = await query_ima.query("test")
     assert payload["ok"] is True and payload["metrics"] is None
+    assert payload["retry_events"] == []
     assert payload["reference_quality"] == "absent" and payload["missing_reference_fields"] == []
     for structured in (None, {"status": "failed", "error_category": "network"}):
         result.structured_content = structured

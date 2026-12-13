@@ -35,6 +35,8 @@ from .models import (
     AnswerResult,
     ErrorStage,
     QueryMetrics,
+    RetryErrorCategory,
+    RetryEvent,
     SSEParseDiagnostics,
     normalize_references,
     IMAMessage,
@@ -1213,7 +1215,7 @@ class IMAAPIClient:
         return bool(codes) and codes == [3]
 
     @staticmethod
-    def _error_category(exc: BaseException) -> str:
+    def _error_category(exc: BaseException) -> RetryErrorCategory:
         if isinstance(exc, AuthenticationError):
             return "authentication"
         if isinstance(exc, asyncio.TimeoutError):
@@ -1269,7 +1271,8 @@ class IMAAPIClient:
         stage = _QueryStage()
         queue_finished_at: Optional[float] = None
         first_text_ms: Optional[int] = None
-        attempts_started = 0
+        retry_events: List[RetryEvent] = []
+        pending_retry: Optional[tuple[RetryErrorCategory, float]] = None
         reference_messages: List[IMAMessage] = []
         last_messages: List[IMAMessage] = []
 
@@ -1278,11 +1281,12 @@ class IMAAPIClient:
             result.references = normalize_references(reference_messages)
             finished_at = time.monotonic()
             queue_end = queue_finished_at if queue_finished_at is not None else finished_at
+            result.retry_events = retry_events
             result.metrics = QueryMetrics(
                 queue_ms=round((queue_end - started_at) * 1000),
                 total_ms=round((finished_at - started_at) * 1000),
                 first_text_ms=first_text_ms,
-                retry_count=max(0, attempts_started - 1),
+                retry_count=len(retry_events),
             )
             logger.info("问答耗时与重试统计", metrics=result.metrics.model_dump())
             return result
@@ -1330,10 +1334,25 @@ class IMAAPIClient:
                     self._ask_semaphore.release()
 
         async def start_attempt() -> str:
-            # 只计实际开始的问答尝试，预算用尽而取消的退避不计。
-            nonlocal attempts_started
-            attempts_started += 1
+            # 通过截止时间检查，在开始会话初始化时才记入重试。
+            nonlocal pending_retry
+            if pending_retry is not None:
+                error_category, delay = pending_retry
+                retry_events.append(RetryEvent(
+                    attempt=len(retry_events) + 2,
+                    error_category=error_category,
+                    delay_ms=round(delay * 1000),
+                ))
+                pending_retry = None
             return await self.init_session(knowledge_base_id=knowledge_base_id)
+
+        def before_retry_sleep(retry_state: RetryCallState) -> None:
+            nonlocal pending_retry
+            _before_retry_sleep(retry_state)
+            assert retry_state.outcome is not None and retry_state.next_action is not None
+            error = retry_state.outcome.exception()
+            assert error is not None
+            pending_retry = (self._error_category(error), retry_state.next_action.sleep)
 
         async def retry_wait(delay: float) -> None:
             stage.value = "retry"
@@ -1388,6 +1407,7 @@ class IMAAPIClient:
         try:
             async with request_slot():
                 async def request_with_retry() -> AnswerResult:
+                    nonlocal pending_retry
                     retryer = AsyncRetrying(
                         stop=stop_after_attempt(self.config.retry_count + 1),
                         wait=wait_exponential(multiplier=1, min=1, max=10),
@@ -1396,7 +1416,7 @@ class IMAAPIClient:
                             and self._should_retry_ask_exception(exc)
                         ),
                         sleep=retry_wait,
-                        before_sleep=_before_retry_sleep,
+                        before_sleep=before_retry_sleep,
                         reraise=True,
                     )
                     async for attempt in retryer:
@@ -1410,6 +1430,7 @@ class IMAAPIClient:
                                     stage.value = "auth_refresh"
                                     if not await within_deadline(self.refresh_token):
                                         raise AuthenticationError(self._build_auth_error_message()) from exc
+                                    pending_retry = ("authentication", 0)
                                     return await attempt_request()
                                 raise
                     stage.value = "retry"
@@ -1423,6 +1444,7 @@ class IMAAPIClient:
                         return finalize(result)
                     delay = min(4.0 * (2 ** code3_retry_used), 16.0) + random.uniform(0.2, 0.8)
                     logger.info("Code=3 等待重试", attempt=code3_retry_used + 1)
+                    pending_retry = ("api", delay)
                     await retry_wait(delay)
                 stage.value = "retry"
                 raise ValueError("Code=3 重试耗尽")

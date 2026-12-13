@@ -248,6 +248,7 @@ def _query_payload(
         "reference_quality": reference_quality,
         "missing_reference_fields": missing_reference_fields,
         "metrics": structured.get("metrics"),
+        "retry_events": structured.get("retry_events", []),
     }
     if not ok:
         payload["error"] = structured.get("error") or "MCP 未返回完整成功结果"

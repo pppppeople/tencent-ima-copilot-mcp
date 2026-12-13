@@ -705,6 +705,7 @@ async def test_deadline_expires_in_backoff_without_retry(client, monkeypatch, re
     assert result.status == "failed" and result.error_category == "timeout"
     assert len(waits) == 1 and post.await_count == 1 and response.closed
     assert result.metrics.retry_count == 0 and result.metrics.first_text_ms is None
+    assert result.retry_events == []
 
 
 @pytest.mark.parametrize("cancel_on_acquire", [False, True], ids=["queued", "slot-handoff"])
@@ -789,11 +790,13 @@ async def test_query_cancellation_during_stream_closes_response_without_retry(cl
     assert post.await_count == 2
 
 
-async def test_query_cancellation_during_code3_backoff_does_not_retry(client, monkeypatch):
+@pytest.mark.parametrize("retry_kind", ["network", "code3"])
+async def test_query_cancellation_during_backoff_does_not_retry(client, monkeypatch, retry_kind):
     from src import ima_client as module
 
     client.config.retry_count = 2
-    response = Response([sse({"Code": 3})])
+    response = (Response(error=aiohttp.ClientConnectionError("synthetic"))
+                if retry_kind == "network" else Response([sse({"Code": 3})]))
     post = attach_response(client, monkeypatch, response)
     post.side_effect = [response, Response([sse(text_frame("下一条回答"))])]
     backing_off = asyncio.Event()
@@ -826,6 +829,7 @@ async def test_query_cancellation_during_code3_backoff_does_not_retry(client, mo
     assert result.status == "complete"
     assert client._extract_text_content(result.messages) == "下一条回答"
     assert post.await_count == 2
+    assert result.metrics.retry_count == 0 and result.retry_events == []
 
 
 async def test_python_client_rejects_budget_above_cap(client, monkeypatch):
@@ -836,17 +840,30 @@ async def test_python_client_rejects_budget_above_cap(client, monkeypatch):
     init.assert_not_awaited()
 
 
-async def test_no_text_network_failure_is_retried(client, monkeypatch):
+@pytest.mark.parametrize("error_type, category", [
+    (aiohttp.ClientConnectionError, "network"),
+    (aiohttp.ClientPayloadError, "payload"),
+])
+async def test_no_text_network_failure_is_retried(client, monkeypatch, error_type, category):
     import src.ima_client as module
-    monkeypatch.setattr(module, "wait_exponential", lambda **kwargs: wait_none())
+
+    backoff = AsyncMock()
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": backoff}))
     client.config.retry_count = 1
-    responses = [Response(error=aiohttp.ClientPayloadError("synthetic")), Response([sse(text_frame("成功"))])]
+    sensitive = "Cookie: test-cookie; X-Ima-Bkn: test-bkn"
+    responses = [Response(error=error_type(sensitive)), Response([sse(text_frame("成功"))])]
     post = attach_response(client, monkeypatch, responses[0])
     post.side_effect = responses
     result = await client.ask_question_complete("test")
     assert result.status == "complete" and post.await_count == 2
     assert client._extract_text_content(result.messages) == "成功"
-    assert result.metrics.retry_count == 1
+    backoff.assert_awaited_once_with(1)
+    assert result.metrics.retry_count == len(result.retry_events) == 1
+    assert result.model_dump()["retry_events"] == [
+        {"attempt": 2, "error_category": category, "delay_ms": 1000},
+    ]
+    assert "test-cookie" not in result.model_dump_json()
+    assert "test-bkn" not in result.model_dump_json()
 
 
 async def test_no_text_exhausted_network_failure_has_category(client, monkeypatch):
@@ -899,11 +916,19 @@ async def test_refresh_auth_failure_is_not_retried_as_network(client, monkeypatc
 
 async def test_code3_exhaustion_is_failed_and_not_success(client, monkeypatch):
     import src.ima_client as module
-    monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+
+    backoff = AsyncMock()
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": backoff}))
+    monkeypatch.setattr(module.random, "uniform", lambda low, high: 0.5)
     post = attach_response(client, monkeypatch, Response([sse({"Code": 3, "Msg": ""})]))
     result = await client.ask_question_complete("test")
     assert result.status == "failed" and result.error_category == "api"
     assert post.await_count == 3
+    assert result.metrics.retry_count == len(result.retry_events) == 2
+    assert result.model_dump()["retry_events"] == [
+        {"attempt": 2, "error_category": "api", "delay_ms": 4500},
+        {"attempt": 3, "error_category": "api", "delay_ms": 8500},
+    ]
 
 
 async def test_refresh_network_exhaustion_is_not_authentication_failure(client, monkeypatch):
@@ -928,12 +953,35 @@ async def test_refresh_network_exhaustion_is_not_authentication_failure(client, 
 
 
 async def test_authentication_rejection_is_distinct_from_network(client, monkeypatch):
+    client.config.retry_count = 2
+    post = attach_response(client, monkeypatch, Response())
     monkeypatch.setattr(client, "ensure_valid_token", AsyncMock(return_value=False))
     refresh = AsyncMock(return_value=False)
     monkeypatch.setattr(client, "refresh_token", refresh)
     result = await client.ask_question_complete("test")
     assert result.status == "failed" and result.error_category == "authentication"
-    assert refresh.await_count == 1
+    refresh.assert_awaited_once()
+    client.init_session.assert_awaited_once()
+    post.assert_not_awaited()
+    assert result.metrics.retry_count == 0 and result.retry_events == []
+
+
+async def test_authentication_recovery_records_the_restarted_attempt(client, monkeypatch):
+    post = attach_response(client, monkeypatch, Response([sse(text_frame("成功"))]))
+    monkeypatch.setattr(client, "ensure_valid_token", AsyncMock(side_effect=[False, True]))
+    refresh = AsyncMock(return_value=True)
+    monkeypatch.setattr(client, "refresh_token", refresh)
+
+    result = await client.ask_question_complete("test")
+
+    assert result.status == "complete"
+    refresh.assert_awaited_once()
+    assert client.init_session.await_count == 2
+    post.assert_awaited_once()
+    assert result.metrics.retry_count == len(result.retry_events) == 1
+    assert result.model_dump()["retry_events"] == [
+        {"attempt": 2, "error_category": "authentication", "delay_ms": 0},
+    ]
 
 
 async def test_json_api_error_does_not_become_success(client, monkeypatch):

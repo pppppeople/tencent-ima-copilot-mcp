@@ -138,6 +138,7 @@ def _answer_tool_result(
         "retryable": result.retryable,
         "recovery_action": result.recovery_action,
         "suggested_action": result.suggested_action,
+        "retry_events": [event.model_dump() for event in result.retry_events],
         "references": [reference.model_dump() for reference in result.references],
         "reference_count": result.reference_count,
         "reference_status": result.reference_status,

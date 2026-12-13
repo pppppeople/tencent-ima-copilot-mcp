@@ -415,7 +415,7 @@ Markdown 包含问题、状态、CLI 收到的回答及结构化引用来源（�
 重试和终态记录。直接调用流式 `ask_question()` 时，日志也使用同一个 ID 关联该次问答和会话重建后的重试。
 ID 的生成与问题、回答和凭证无关。
 
-#### 查询阶段耗时与重试次数
+#### 查询阶段耗时与重试明细
 
 进入 `ask_question_complete()` 的查询返回 `complete`、`partial` 或 `failed` 时，`AnswerResult`、两个 MCP 问答工具的 `structuredContent` 和 CLI 问答 JSON 都提供 `metrics`。三个耗时从等待问答配额前开始，用 `time.monotonic()` 测量并取整到毫秒。
 
@@ -425,6 +425,16 @@ ID 的生成与问题、回答和凭证无关。
 | `total_ms` | 到生成问答结果的总耗时，含排队、会话准备、流读取及实际发生的退避 |
 | `first_text_ms` | 到收到第一段非空白回答正文的耗时，含排队和此前重试。引用、状态帧和空白不计作正文，无正文时为 `null` |
 | `retry_count` | 首次尝试后实际启动的完整问答尝试数，包括瞬态故障重试、`Code=3` 重试和认证恢复后的再次尝试。每次尝试从会话初始化开始计，刷新 Token 或会话初始化自身的内部重试不单列，退避超时而未再次尝试时也不计 |
+
+`AnswerResult`、MCP `structuredContent` 和 CLI 问答 JSON 都提供按实际启动顺序排列的 `retry_events`，本服务返回 `metrics` 时，`metrics.retry_count` 等于该列表长度。每条事件只包含以下三项，省略异常原文、请求头和 SSE 载荷。
+
+| 字段 | 含义 |
+| --- | --- |
+| `attempt` | 本次问答的尝试序号，首次尝试为 1，第一条重试事件为 2 |
+| `error_category` | 触发这次重试的错误分类，如 `network`、`payload` 或 `timeout`。`Code=3` 使用 `api`，认证恢复后的重新尝试使用 `authentication` |
+| `delay_ms` | 为这次重试设置的退避时间，四舍五入到毫秒。认证刷新后立即重试时为 0 |
+
+未实际发起重试时返回 `[]`，例如首次尝试即因认证失败而终止、第一次退避期间预算耗尽，或请求在进入问答前被拒绝。任务取消仍传播 `CancelledError`，取消时尚未开始的重试不会记入。旧服务未提供 `retry_events` 或 CLI 未取得问答结果时，CLI 输出 `[]`。
 
 现有服务日志以 INFO 级别为每个问答终态写入一条「问答耗时与重试统计」，统计对象仅包含上述四个数字或 `null`，无问题正文、回答内容、Cookie 或 BKN。统计默认写入服务日志。进入问答前即被拒绝的请求没有 `metrics`，CLI 遇到缺少该字段的响应时输出 `metrics: null`。
 
