@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import stat
 import sys
@@ -442,20 +443,59 @@ async def compare_kbs(
     *,
     output_mode: AnswerOutputMode = "full",
     timeout: float | None = None,
+    total_timeout: float | None = None,
 ) -> dict[str, Any]:
-    results = []
-    for knowledge_base_id in knowledge_base_ids:
+    loop = asyncio.get_running_loop()
+    deadline = None if total_timeout is None else loop.time() + total_timeout
+    results: list[dict[str, Any]] = []
+    started_count = 0
+
+    async def run_queries() -> None:
+        nonlocal started_count
+        for knowledge_base_id in knowledge_base_ids:
+            if deadline is not None and loop.time() >= deadline:
+                break
+            started_count += 1
+            try:
+                result = await query(
+                    question, knowledge_base_id, output_mode=output_mode, timeout=timeout
+                )
+            except Exception as exc:
+                result = _query_payload(
+                    question,
+                    output_mode=output_mode,
+                    structured=_exception_diagnostic(exc),
+                )
+            results.append({"knowledge_base_id": knowledge_base_id, **result})
+
+    if deadline is None:
+        await run_queries()
+    else:
+        task = asyncio.create_task(run_queries())
         try:
-            result = await query(
-                question, knowledge_base_id, output_mode=output_mode, timeout=timeout
-            )
-        except Exception as exc:
+            done, _ = await asyncio.wait((task,), timeout=max(0, deadline - loop.time()))
+            if done:
+                task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        for index in range(len(results), len(knowledge_base_ids)):
+            started = index < started_count
             result = _query_payload(
                 question,
                 output_mode=output_mode,
-                structured=_exception_diagnostic(exc),
+                structured={
+                    "status": "failed" if started else "not_started",
+                    "error_category": "timeout",
+                    "error": (
+                        "对照查询整体预算耗尽，已取消查询"
+                        if started else "对照查询整体预算耗尽，未启动查询"
+                    ),
+                },
             )
-        results.append({"knowledge_base_id": knowledge_base_id, **result})
+            results.append({"knowledge_base_id": knowledge_base_ids[index], **result})
     return {
         "ok": all(result["ok"] for result in results),
         "question": question,
@@ -471,6 +511,16 @@ def _parse_timeout(value: str) -> float:
     except ValueError:
         pass
     raise argparse.ArgumentTypeError(f"timeout 必须大于 0 且不超过 {MAX_ASK_TIMEOUT} 秒")
+
+
+def _parse_compare_total_timeout(value: str) -> float:
+    try:
+        timeout = float(value)
+        if math.isfinite(timeout) and timeout > 0:
+            return timeout
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("compare-total-timeout 必须是有限正数（秒）")
 
 
 def _save_markdown(path: Path, payload: dict[str, Any]) -> None:
@@ -831,6 +881,12 @@ def main() -> None:
         help="Compare knowledge bases in the specified order (put question first)",
     )
     parser.add_argument("--timeout", type=_parse_timeout, help="Per-answer budget in seconds")
+    parser.add_argument(
+        "--compare-total-timeout",
+        type=_parse_compare_total_timeout,
+        metavar="SECONDS",
+        help="Total budget in seconds for --compare-kbs",
+    )
     parser.add_argument("--save-md", type=Path, metavar="PATH", help="Save the answer as Markdown")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument(
@@ -875,6 +931,9 @@ def main() -> None:
         help="Run offline checks against synthetic data without loading configuration",
     )
     args = parser.parse_args()
+
+    if args.compare_total_timeout is not None and args.compare_kbs is None:
+        parser.error("--compare-total-timeout 必须和 --compare-kbs 一起使用")
 
     if args.self_test:
         if any(value is not None for value in (
@@ -949,7 +1008,11 @@ def main() -> None:
         if args.compare_kbs is not None:
             payload = asyncio.run(
                 compare_kbs(
-                    args.question, args.compare_kbs, output_mode=output_mode, timeout=args.timeout
+                    args.question,
+                    args.compare_kbs,
+                    output_mode=output_mode,
+                    timeout=args.timeout,
+                    total_timeout=args.compare_total_timeout,
                 )
             )
         else:

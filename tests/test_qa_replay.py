@@ -8,6 +8,7 @@ import re
 import socket
 import sys
 from collections import deque
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -446,10 +447,13 @@ def test_compare_cli_matches_single_results(capsys, compare_replay, mode):
                 assert result["output_limited"] is True
 
 
-def test_compare_cli_timeout_applies_to_each_kb(capsys, compare_replay):
+@pytest.mark.parametrize("total_budget", [(), ("--compare-total-timeout", "600")])
+def test_compare_cli_timeout_applies_to_each_kb(capsys, compare_replay, total_budget):
     run, _, events, slow_kbs = compare_replay
     slow_kbs.add("kb-a")
-    code, output = run(capsys, "--timeout", "0.75", "--compare-kbs", "kb-a", "kb-b")
+    code, output = run(
+        capsys, "--timeout", "0.75", "--compare-kbs", "kb-a", "kb-b", *total_budget,
+    )
     timed_out, completed = json.loads(output.out)["results"]
     assert code == 2
     assert timed_out["status"] == "failed"
@@ -458,8 +462,90 @@ def test_compare_cli_timeout_applies_to_each_kb(capsys, compare_replay):
     assert completed["status"] == "complete"
     assert events == [("init", "kb-a"), ("init", "kb-b"), ("qa", "kb-b")]
 
-    code, output = run(capsys, "--compare-kbs", "kb-a", "kb-b")
+    code, output = run(capsys, "--compare-kbs", "kb-a", "kb-b", *total_budget)
     assert code == 0 and json.loads(output.out)["ok"] is True
+
+
+def test_compare_cli_total_timeout_preserves_results_and_cancels_query(monkeypatch, capsys):
+    started = []
+    cancelled = []
+    closed = []
+
+    async def call_tool(tool, params, *, raise_on_error):
+        assert tool == "ask_with_kb" and not raise_on_error
+        assert params["timeout"] == 30
+        kb_id = params["knowledge_base_id"]
+        started.append(kb_id)
+        if kb_id == "kb-c":
+            try:
+                # Bound the test even if the CLI ignores the overall budget.
+                await asyncio.wait_for(asyncio.Future(), timeout=2)
+            except asyncio.CancelledError:
+                cancelled.append(kb_id)
+                raise
+        return SimpleNamespace(
+            content=[SimpleNamespace(text=f"{kb_id} 的回答")],
+            is_error=False,
+            structured_content={
+                "ok": True, "status": "complete", "request_id": f"request-{kb_id}",
+                "references": [{"title": f"{kb_id} 的来源"}],
+            },
+        )
+
+    @asynccontextmanager
+    async def mock_client(transport, *, timeout):
+        assert timeout == 180
+        try:
+            yield SimpleNamespace(call_tool=call_tool)
+        finally:
+            closed.append(started[-1])
+
+    monkeypatch.setattr(query_ima, "mcp_transport", lambda url: object())
+    monkeypatch.setattr(query_ima, "_mcp_client", mock_client)
+    kb_ids = ["kb-a", "kb-b", "kb-c", "kb-d"]
+    code, output = run_query_cli(
+        monkeypatch, capsys, "--timeout", "30", "--compare-total-timeout", "0.5",
+        "--compare-kbs", *kb_ids,
+    )
+
+    assert code == 2 and output.err == ""
+    payload = json.loads(output.out)
+    assert payload["ok"] is False
+    assert started == closed == kb_ids[:3]
+    assert cancelled == ["kb-c"]
+    results = payload["results"]
+    assert [result["knowledge_base_id"] for result in results] == kb_ids
+    assert [result["status"] for result in results] == [
+        "complete", "complete", "failed", "not_started",
+    ]
+    for result, kb_id in zip(results[:2], kb_ids[:2]):
+        assert result["ok"] is True
+        assert result["request_id"] == f"request-{kb_id}"
+        assert result["answer"] == f"{kb_id} 的回答"
+        assert result["references"] == [{"title": f"{kb_id} 的来源"}]
+    for result in results[2:]:
+        assert result["ok"] is False and result["error_category"] == "timeout"
+        assert result["request_id"] is None and result["answer"] == ""
+        assert result["references"] == []
+
+
+async def test_compare_checks_deadline_before_starting_each_kb(monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    started = []
+
+    async def mock_query(question, kb_id, **kwargs):
+        started.append(kb_id)
+        monkeypatch.setattr(loop, "time", lambda: clock() + 2)
+        return {"ok": True, "status": "complete"}
+
+    monkeypatch.setattr(query_ima, "query", mock_query)
+    payload = await query_ima.compare_kbs("对照问题", ["kb-a", "kb-b"], total_timeout=1)
+
+    assert started == ["kb-a"]
+    assert [result["status"] for result in payload["results"]] == [
+        "complete", "not_started",
+    ]
 
 
 def test_compare_cli_continues_after_mcp_connection_error(monkeypatch, capsys, compare_replay):
@@ -607,3 +693,21 @@ def test_compare_cli_rejects_invalid_timeout_before_mcp(monkeypatch, capsys, tim
     )
     assert code == 2
     assert output.out == "" and "timeout" in output.err
+
+
+@pytest.mark.parametrize("args", [
+    ("--compare-total-timeout=0", "--compare-kbs", "kb-a"),
+    ("--compare-total-timeout=-1", "--compare-kbs", "kb-a"),
+    ("--compare-total-timeout=nan", "--compare-kbs", "kb-a"),
+    ("--compare-total-timeout=inf", "--compare-kbs", "kb-a"),
+    ("--compare-total-timeout=invalid", "--compare-kbs", "kb-a"),
+    ("--compare-total-timeout=1",),
+])
+def test_cli_rejects_invalid_compare_total_timeout_before_mcp(monkeypatch, capsys, args):
+    def forbid_mcp(url):
+        pytest.fail("Invalid overall budget reached MCP")
+
+    monkeypatch.setattr(query_ima, "mcp_transport", forbid_mcp)
+    code, output = run_query_cli(monkeypatch, capsys, *args)
+    assert code == 2
+    assert output.out == "" and "--compare-total-timeout" in output.err

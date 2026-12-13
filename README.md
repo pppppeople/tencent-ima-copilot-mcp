@@ -402,6 +402,7 @@ JSON 保留 `status`、`truncated`、`reference_count`、`reference_status`、`r
 
 ```bash
 python query_ima.py "总结处理流程" --timeout 30 --compare-kbs kb-a kb-b
+python query_ima.py "总结处理流程" --timeout 30 --compare-total-timeout 45 --compare-kbs kb-a kb-b kb-c
 # 安装后也可使用 ima-query，可加 --references-first
 ```
 
@@ -410,12 +411,18 @@ python query_ima.py "总结处理流程" --timeout 30 --compare-kbs kb-a kb-b
 范围为 `0 < timeout <= 300`。默认使用服务端的 300 秒预算。对照查询为每个知识库单独计算预算，
 沿用服务端的并发配额和 CLI 的 180 秒客户端等待上限。
 
+`--compare-total-timeout` 仅与 `--compare-kbs` 搭配，接受以秒为单位的有限正数，支持小数。
+省略时，各库仍依次查询，各自使用单库预算。指定后，整组查询共用一个从首库连接前开始计算的截止时间，
+各库的 `--timeout` 仍原样传给服务端。整组预算耗尽时，CLI 保留已完成的结果，取消正在等待的查询，
+将该库标为 `failed`（`error_category: "timeout"`），后续未启动的库按原顺序标为 `not_started`。
+`not_started` 仅出现在 CLI 的对照结果中。取消是否传到 MCP 服务端取决于传输层和框架。
+
 JSON 顶层包含 `ok`、`question` 和按查询顺序排列的 `results`。每项由 `knowledge_base_id`
 和单问答 JSON 字段组成，包括各自的 `request_id`、`status`、`answer`、`references` 及适用的错误信息。
-如果某个知识库失败或 MCP 调用异常，CLI 记录该项并继续查询后续知识库。所有结果完整时
-`ok=true`、退出码为 `0`；有任一部分回答或失败时 `ok=false`、退出码为 `2`。
+如果某个知识库失败或 MCP 调用异常，CLI 记录该项，并在预算允许时继续查询后续知识库。所有结果完整时
+`ok=true`、退出码为 `0`。有部分回答、失败或未启动项时，`ok=false`、退出码为 `2`。
 MCP 调用抛出异常时，该库的 `error` 只包含错误分类及适用的 HTTP 状态码，例如 `http_status (HTTP 503)`。
-`tests/test_qa_replay.py` 使用假凭证、HTTP 回放和模拟时钟验证对照输出、单库失败隔离与超时预算。
+`tests/test_qa_replay.py` 离线验证对照输出、单库失败隔离、单库超时及整组超时后的取消和未启动状态。
 
 #### CLI 本地 Markdown 导出
 
