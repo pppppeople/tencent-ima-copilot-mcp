@@ -144,7 +144,10 @@ async def test_references_first_keeps_failed_result_metadata(offline_server, mon
     limit = offline_server.ANSWER_PREVIEW_MAX_CHARS
     parsed = answer("failed", "parse", with_text=False)
     parsed.error = "合成错误" * limit
-    parsed.diagnostics = SSEParseDiagnostics(frames_total=1, frames_invalid=1, last_event="invalid_json")
+    parsed.diagnostics = SSEParseDiagnostics(
+        frames_total=1, frames_invalid=1, last_event="invalid_json",
+        invalid_frames=[{"frame_index": 1, "reason": "invalid_json"}],
+    )
     parsed.metrics = QueryMetrics(queue_ms=8, total_ms=40, first_text_ms=None, retry_count=0)
     monkeypatch.setattr(offline_server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
 
@@ -161,6 +164,9 @@ async def test_references_first_keeps_failed_result_metadata(offline_server, mon
     payload = await query_ima.query("test", output_mode="references_first")
     for key, value in compact.structured_content.items():
         assert payload[key] == value
+    assert payload["diagnostics"]["invalid_frames"] == [
+        {"frame_index": 1, "reason": "invalid_json"},
+    ]
 
 
 async def test_references_first_keeps_validation_metadata(offline_server):
@@ -571,17 +577,23 @@ async def test_mcp_protocol_preserves_completeness_and_text(
 
 
 @pytest.mark.parametrize("status", ["partial", "failed"])
-async def test_mcp_returns_sse_parse_diagnostics(server, monkeypatch, status):
+@pytest.mark.parametrize("tool, params", [
+    ("ask", {"question": "test"}),
+    ("ask_with_kb", {"question": "test", "knowledge_base_id": "test-kb"}),
+])
+async def test_mcp_returns_sse_parse_diagnostics(server, monkeypatch, status, tool, params):
     parsed = answer(status, "parse")
     parsed.diagnostics = SSEParseDiagnostics(
-        frames_total=2, frames_invalid=1, last_event="invalid_json"
+        frames_total=2, frames_invalid=1, last_event="invalid_json",
+        invalid_frames=[{"frame_index": 2, "reason": "invalid_json"}],
     )
     monkeypatch.setattr(server.ima_client, "ask_question_complete", AsyncMock(return_value=parsed))
     async with Client(server.mcp) as client:
-        result = await client.call_tool("ask", {"question": "test"}, raise_on_error=False)
+        result = await client.call_tool(tool, params, raise_on_error=False)
     assert result.is_error and result.structured_content["status"] == status
     assert result.structured_content["diagnostics"] == {
         "frames_total": 2, "frames_invalid": 1, "last_event": "invalid_json",
+        "invalid_frames": [{"frame_index": 2, "reason": "invalid_json"}],
     }
 
 

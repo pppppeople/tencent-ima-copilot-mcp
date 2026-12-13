@@ -734,8 +734,7 @@ class IMAAPIClient:
             except (
                 ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError
             ) as exc:
-                diagnostics.frames_invalid += 1
-                diagnostics.last_event = (
+                diagnostics.record_invalid_frame(
                     "invalid_json" if isinstance(exc, json.JSONDecodeError) else "invalid_frame"
                 )
                 return None

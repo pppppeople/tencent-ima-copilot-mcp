@@ -493,6 +493,7 @@ async def test_only_bad_frames_fail_explicitly(client):
         await collect(client, response)
     assert error.value.diagnostics.model_dump() == {
         "frames_total": 1, "frames_invalid": 1, "last_event": "invalid_json",
+        "invalid_frames": [{"frame_index": 1, "reason": "invalid_json"}],
     }
     assert response.iterations == 1 and response.closed
 
@@ -528,14 +529,18 @@ async def test_sse_parse_summary_is_safe_even_with_raw_logging_enabled(
     question = "synthetic-question-body"
     first_answer = "synthetic-answer-start"
     last_answer = "synthetic-answer-end"
-    auth_header = "Authorization: Bearer synthetic-auth-header"
-    cookie_header = "Cookie: synthetic-response-cookie"
-    malformed_json = f'data: {{"unfinished":"{cookie_header}\n\n'.encode()
+    auth_token = "synthetic-auth-header"
+    cookie_value = "synthetic-response-cookie"
+    malformed_json = f'data: {{"unfinished":"Cookie: {cookie_value}\n\n'.encode()
     wire = (
         b': keepalive\nevent: synthetic-untrusted-event\nid: 1\nretry: 10\ndata:\n'
         + sse(text_frame(first_answer), {"Type": "loading"})
         + malformed_json
-        + sse({"type": "knowledgeBase", "medias": auth_header}, text_frame(last_answer))
+        + sse(
+            {"Type": "loading"},
+            {"type": "knowledgeBase", "medias": f"Authorization: Bearer {auth_token}"},
+            text_frame(last_answer),
+        )
         + b'data: [DONE]'
     )
     response = Response([wire[:47], wire[47:]])
@@ -550,17 +555,46 @@ async def test_sse_parse_summary_is_safe_even_with_raw_logging_enabled(
     assert result.status == "partial" and result.truncated and result.error_category == "parse"
     assert client._extract_text_content(result.messages) == first_answer + last_answer
     summary = result.diagnostics.model_dump()
-    assert summary == {"frames_total": 5, "frames_invalid": 2, "last_event": "invalid_frame"}
+    assert summary == {
+        "frames_total": 6, "frames_invalid": 2, "last_event": "invalid_frame",
+        "invalid_frames": [
+            {"frame_index": 3, "reason": "invalid_json"},
+            {"frame_index": 5, "reason": "invalid_frame"},
+        ],
+    }
     summary_logs = [entry for entry in logs if entry.record["message"] == "SSE 解析异常"]
     assert len(summary_logs) == 1 and summary_logs[0].record["extra"]["diagnostics"] == summary
     output = json.dumps(summary) + result.error + "".join(logs)
     for sensitive in (
-        question, first_answer, last_answer, auth_header, cookie_header,
-        "test-cookie", "test-bkn", "synthetic-untrusted-event",
+        question, first_answer, last_answer, "synthetic-untrusted-event",
     ):
         assert sensitive not in output
+    serialized_result = result.model_dump_json()
+    for credential in (auth_token, cookie_value, "test-cookie", "test-bkn"):
+        assert credential not in output and credential not in serialized_result
     assert not list(raw_dir.iterdir())
     assert response.iterations == 1 and response.json_reads == 0 and post.await_count == 1
+
+
+async def test_sse_invalid_frames_limit_preserves_total_and_later_answer(client, monkeypatch):
+    wire = (
+        sse({"Type": "loading"})
+        + b"data: {broken}\n\n" * 11
+        + sse([], text_frame("后续有效回答"), trailing_newline=False)
+    )
+    response = Response([wire])
+    post = attach_response(client, monkeypatch, response)
+    result = await client.ask_question_complete("test")
+
+    assert result.status == "partial" and result.truncated and result.error_category == "parse"
+    assert client._extract_text_content(result.messages) == "后续有效回答"
+    assert result.diagnostics.model_dump() == {
+        "frames_total": 14, "frames_invalid": 12, "last_event": "invalid_frame",
+        "invalid_frames": [
+            {"frame_index": index, "reason": "invalid_json"} for index in range(2, 12)
+        ],
+    }
+    assert response.iterations == 1 and response.closed and post.await_count == 1
 
 
 @pytest.mark.parametrize("invalid_bytes", [b"\xff", b"\xe4"])
@@ -571,6 +605,7 @@ async def test_sse_utf8_failure_has_safe_summary(client, monkeypatch, invalid_by
     assert result.status == "partial" and result.error_category == "parse"
     assert result.diagnostics.model_dump() == {
         "frames_total": 1, "frames_invalid": 0, "last_event": "invalid_utf8",
+        "invalid_frames": [],
     }
     assert response.iterations == 1 and response.json_reads == 0 and post.await_count == 1
 

@@ -145,12 +145,32 @@ def normalize_references(messages: List[IMAMessage]) -> List[AnswerReference]:
     return references
 
 
+SSEInvalidFrameReason = Literal["invalid_json", "invalid_frame"]
+_MAX_SSE_INVALID_FRAMES = 10
+
+
+class SSEInvalidFrame(BaseModel):
+    frame_index: int = Field(ge=1)
+    reason: SSEInvalidFrameReason
+
+
 class SSEParseDiagnostics(BaseModel):
-    """一条 SSE 响应中的解析计数及最近一次解析异常的分类。"""
+    """一条 SSE 响应中的解析计数、异常分类及有限的帧位置。"""
 
     frames_total: int = 0
     frames_invalid: int = 0
-    last_event: Optional[Literal["invalid_json", "invalid_frame", "invalid_utf8"]] = None
+    last_event: Optional[Literal[SSEInvalidFrameReason, "invalid_utf8"]] = None
+    invalid_frames: List[SSEInvalidFrame] = Field(
+        default_factory=list, max_length=_MAX_SSE_INVALID_FRAMES,
+    )
+
+    def record_invalid_frame(self, reason: SSEInvalidFrameReason) -> None:
+        self.frames_invalid += 1
+        self.last_event = reason
+        if len(self.invalid_frames) < _MAX_SSE_INVALID_FRAMES:
+            self.invalid_frames.append(SSEInvalidFrame(
+                frame_index=self.frames_total, reason=reason,
+            ))
 
 
 class QueryMetrics(BaseModel):
