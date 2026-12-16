@@ -32,6 +32,8 @@
 
 Docker Run 和 Compose 均以 `127.0.0.1:8081:8081` 发布宿主端口，仅允许本机访问；容器内保持监听 `0.0.0.0:8081`，供端口转发使用。当前 MCP 端点没有调用方认证，需要跨主机使用时须另行设计认证与访问边界，不要直接改回全接口发布。
 
+Docker 从仓库根目录构建。构建阶段先复制 `pyproject.toml`、打包元数据引用的 `README.md`、声明的四个 Python 模块和 `src/` 包，再用 `pip install --user .` 安装项目及其运行依赖。这些文件均包含在 `.dockerignore` 筛选后的构建上下文中。
+
 #### 1. 使用 Docker Run
 
 ```bash
@@ -78,8 +80,9 @@ docker-compose logs -f
 
 #### 1. 安装依赖
 
+本地和 Docker 的运行依赖统一在 `pyproject.toml` 的 `[project].dependencies` 维护。从仓库根目录运行 `python -m pip install -r requirements.txt` 也可安装项目及运行依赖，该文件通过 `-e .` 引用项目。开发环境用以下命令同时安装 `dev` 依赖。
+
 ```bash
-# 本地安装从 pyproject.toml 读取依赖，Docker 构建从 requirements.txt 读取运行依赖
 python -m pip install -e '.[dev]'
 ```
 

@@ -3,9 +3,10 @@ FROM python:3.11-slim AS builder
 
 WORKDIR /app
 
-# Install dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+# Install the project and its runtime dependencies from pyproject.toml
+COPY pyproject.toml README.md ima_server_simple.py query_ima.py ima_auth_receiver.py update_cookie.py ./
+COPY src/ ./src/
+RUN pip install --no-cache-dir --user .
 
 # Final stage
 FROM python:3.11-slim
