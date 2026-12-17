@@ -58,12 +58,13 @@ docker logs -f ima-copilot-mcp
 
 #### 2. 使用 Docker Compose（更便捷）
 
-创建 `.env` 文件（或直接在 shell 中设置环境变量）：
+在 `docker-compose.yml` 所在目录创建 `.env` 文件（或在 shell 中导出以下三个变量）。仓库自带的 Compose 配置通过 `IMA_KNOWLEDGE_BASE_ID` 传入知识库 ID。
 
 ```bash
 # .env 文件
 IMA_X_IMA_COOKIE="your_x_ima_cookie_here"
 IMA_X_IMA_BKN="your_x_ima_bkn_here"
+IMA_KNOWLEDGE_BASE_ID="your_knowledge_base_id"
 ```
 
 启动服务：
